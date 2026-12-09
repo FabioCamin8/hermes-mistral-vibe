@@ -1,0 +1,12 @@
+{
+  "id": 2,
+  "jsonrpc": "2.0",
+  "result": {
+    "authState": "vibe_home_env_file",
+    "authenticated": true,
+    "configError": null,
+    "customDomain": null,
+    "customDomainLocked": false,
+    "signOutAvailable": true
+  }
+}

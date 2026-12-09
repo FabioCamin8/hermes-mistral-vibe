@@ -1,0 +1,28 @@
+[project]
+name = "hermes-mistral-vibe"
+version = "0.2.0"
+description = "Hermes Agent provider for the Mistral Vibe subscription via stock vibe-acp (Phase 0)"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["vibe_core", "fake_acp"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+extend-exclude = ["research/probes"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

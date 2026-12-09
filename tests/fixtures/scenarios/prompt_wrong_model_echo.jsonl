@@ -1,0 +1,5 @@
+{"kind":"meta","name":"prompt_wrong_model_echo","description":"Config echo returns a different model before any prompt"}
+{"kind":"respond","method":"session/new","result":{"sessionId":"fake-session-1","configOptions":[]}}
+{"kind":"respond","method":"session/set_config_option","times":1,"result":{"configOptions":[{"id":"model","currentValue":"mistral-large-4-0"},{"id":"thinking","currentValue":"low"},{"id":"mode","currentValue":"ask"}]}}
+{"kind":"respond","method":"session/set_config_option","times":1,"result":{"configOptions":[{"id":"model","currentValue":"mistral-large-4-0"},{"id":"thinking","currentValue":"low"},{"id":"mode","currentValue":"ask"}]}}
+{"kind":"respond","method":"session/close","result":{}}

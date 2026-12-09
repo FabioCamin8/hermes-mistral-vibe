@@ -1,0 +1,2 @@
+{"kind":"meta","name":"auth_required","description":"Session creation requires Vibe authentication"}
+{"kind":"respond","method":"session/new","error":{"code":-32000,"message":"Missing API key for mistral provider."}}

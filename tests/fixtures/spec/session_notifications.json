@@ -1,0 +1,140 @@
+[
+  {
+    "jsonrpc": "2.0",
+    "method": "session/update",
+    "params": {
+      "sessionId": "h:2060178b95ad",
+      "update": {
+        "_meta": {
+          "cachedTokens": 0,
+          "completionTokens": 0,
+          "lastTurnDuration": 0.0,
+          "lastTurnTotalTokens": 0,
+          "promptTokens": 0,
+          "steps": 0,
+          "tokensPerSecond": 0.0,
+          "totalTokens": 0
+        },
+        "sessionUpdate": "usage_update",
+        "size": 202144,
+        "used": 0
+      }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "method": "session/update",
+    "params": {
+      "sessionId": "h:2060178b95ad",
+      "update": {
+        "availableCommands": [
+          {
+            "description": "Compact conversation history by summarizing. Optionally pass instructions to guide the summary",
+            "input": {
+              "hint": "Optional instructions to guide the compaction summary"
+            },
+            "name": "<redacted>"
+          },
+          {
+            "description": "Show data retention information",
+            "name": "<redacted>"
+          },
+          {
+            "description": "A relentless interview to sharpen a plan or design.",
+            "input": {
+              "hint": "instructions for the skill"
+            },
+            "name": "<redacted>"
+          },
+          {
+            "description": "A relentless interview to sharpen a plan or design, which also creates docs (ADR's and glossary) as we go.",
+            "input": {
+              "hint": "instructions for the skill"
+            },
+            "name": "<redacted>"
+          },
+          {
+            "description": "Compact the current conversation into a handoff document for another agent to pick up.",
+            "input": {
+              "hint": "instructions for the skill"
+            },
+            "name": "<redacted>"
+          },
+          {
+            "description": "Show available commands and keyboard shortcuts",
+            "name": "<redacted>"
+          },
+          {
+            "description": "Show path to current session log directory",
+            "name": "<redacted>"
+          },
+          {
+            "description": "Show MCP OAuth status, login guidance, or log out an OAuth MCP server",
+            "input": {
+              "hint": "status | login <alias> | logout <alias>"
+            },
+            "name": "<redacted>"
+          },
+          {
+            "description": "Configure proxy and SSL certificate settings",
+            "input": {
+              "hint": "KEY value to set, KEY to unset, or empty for help"
+            },
+            "name": "<redacted>"
+          },
+          {
+            "description": "Reload configuration, agent instructions, and skills from disk",
+            "name": "<redacted>"
+          },
+          {
+            "description": "Retry a failed or interrupted response; optionally pass additional instructions",
+            "input": {
+              "hint": "Optional additional instructions for the retry"
+            },
+            "name": "<redacted>"
+          },
+          {
+            "description": "Code search for the current repository. Use this before Grep, Glob or find whenever you need to locate code, such as where something is implemented, which file defines a function, class or symbol, how a feature works, or where docs and config live.",
+            "input": {
+              "hint": "instructions for the skill"
+            },
+            "name": "<redacted>"
+          },
+          {
+            "description": "Show Vibe plan usage and when it resets",
+            "name": "<redacted>"
+          },
+          {
+            "description": "Create a Vibe plugin package \u2014 the Agent Plugins 1.0 format with optional Vibe extensions for skills, MCP servers, hooks, knowledge, agents, libraries, and connectors. Use when the user wants to create, scaffold, or author a plugin for Mistral Vibe.",
+            "input": {
+              "hint": "instructions for the skill"
+            },
+            "name": "<redacted>"
+          },
+          {
+            "description": "Import the user's setup from other coding CLIs (Claude Code, Codex, OpenCode) into Vibe \u2014 instructions, skills, subagents, commands, hooks, MCP servers, permissions, and plugins. Load when the user wants to switch to Vibe, import or reuse another CLI's configuration, or asks whether a file from another CLI works in Vibe.",
+            "input": {
+              "hint": "instructions for the skill"
+            },
+            "name": "<redacted>"
+          },
+          {
+            "description": "Load this skill before creating, updating, or deleting a Vibe skill, or whenever you plan to add or modify SKILL.md files under a skills directory. It explains Vibe's SKILL.md frontmatter, discovery order, support files, and the permission flow.",
+            "input": {
+              "hint": "instructions for the skill"
+            },
+            "name": "<redacted>"
+          },
+          {
+            "description": "Create, reuse, and clean up git worktrees under $VIBE_HOME/worktrees. Use when the user wants to work in an isolated git worktree, create a worktree for a task, or list/remove existing worktrees.",
+            "input": {
+              "hint": "instructions for the skill"
+            },
+            "name": "<redacted>"
+          }
+        ],
+        "sessionUpdate": "available_commands_update"
+      }
+    }
+  }
+]

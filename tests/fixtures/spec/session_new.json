@@ -1,0 +1,161 @@
+{
+  "id": 3,
+  "jsonrpc": "2.0",
+  "result": {
+    "_meta": {
+      "workspace_trust": {
+        "details": null,
+        "status": "untrusted"
+      }
+    },
+    "configOptions": [
+      {
+        "category": "mode",
+        "currentValue": "accept-edits",
+        "id": "mode",
+        "name": "Session Mode",
+        "options": [
+          {
+            "description": "Requires approval for tool executions",
+            "name": "Ask",
+            "value": "ask"
+          },
+          {
+            "description": "Auto-approves file edits only",
+            "name": "Accept Edits",
+            "value": "accept-edits"
+          },
+          {
+            "description": "Auto-approves all tool executions",
+            "name": "Auto Approve",
+            "value": "auto-approve"
+          }
+        ],
+        "type": "select"
+      },
+      {
+        "category": "model",
+        "currentValue": "zai-glm-5-3-flash-vibe-free",
+        "id": "model",
+        "name": "Model",
+        "options": [
+          {
+            "_meta": {
+              "thinking_levels": [
+                "low",
+                "medium",
+                "high"
+              ]
+            },
+            "description": "mistral-large-4-0",
+            "name": "Mistral Large 4",
+            "value": "mistral-large-4-0"
+          },
+          {
+            "_meta": {
+              "thinking_levels": [
+                "off",
+                "high"
+              ]
+            },
+            "description": "mistral-medium-latest",
+            "name": "Mistral Medium 3.5",
+            "value": "mistral-medium-latest"
+          },
+          {
+            "_meta": {
+              "thinking_levels": [
+                "low",
+                "high",
+                "max"
+              ]
+            },
+            "description": "zai-glm-5-3",
+            "name": "GLM 5.3 (Mistral Hosted)",
+            "value": "zai-glm-5-3"
+          },
+          {
+            "_meta": {
+              "thinking_levels": [
+                "low",
+                "high",
+                "max"
+              ]
+            },
+            "description": "zai-glm-5-3-flash",
+            "name": "GLM 5.3 Flash (Mistral Hosted)",
+            "value": "zai-glm-5-3-flash"
+          },
+          {
+            "_meta": {
+              "thinking_levels": [
+                "low",
+                "high",
+                "max"
+              ]
+            },
+            "description": "zai-glm-5-3-flash-vibe-free",
+            "name": "GLM 5.3 Flash (Mistral Hosted)",
+            "value": "zai-glm-5-3-flash-vibe-free"
+          },
+          {
+            "_meta": {
+              "thinking_levels": [
+                "off",
+                "low",
+                "high",
+                "max"
+              ]
+            },
+            "description": "deepseek-v4-1-flash-1017",
+            "name": "DeepSeek V4.1 Flash (Mistral Hosted)",
+            "value": "deepseek-v4-1-flash-1017"
+          }
+        ],
+        "type": "select"
+      },
+      {
+        "category": "thought_level",
+        "currentValue": "high",
+        "id": "thinking",
+        "name": "Thinking",
+        "options": [
+          {
+            "name": "Low",
+            "value": "low"
+          },
+          {
+            "name": "High",
+            "value": "high"
+          },
+          {
+            "name": "Max",
+            "value": "max"
+          }
+        ],
+        "type": "select"
+      }
+    ],
+    "modes": {
+      "availableModes": [
+        {
+          "description": "Requires approval for tool executions",
+          "id": "ask",
+          "name": "Ask"
+        },
+        {
+          "description": "Auto-approves file edits only",
+          "id": "accept-edits",
+          "name": "Accept Edits"
+        },
+        {
+          "description": "Auto-approves all tool executions",
+          "id": "auto-approve",
+          "name": "Auto Approve"
+        }
+      ],
+      "currentModeId": "accept-edits"
+    },
+    "sessionId": "h:2060178b95ad"
+  }
+}

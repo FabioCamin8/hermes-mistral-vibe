@@ -1,0 +1,3 @@
+{"kind":"meta","name":"identity_missing","description":"Identity response has no user id"}
+{"kind":"respond","method":"_identity/read","result":{"organization":{"id":"org-fake-1"}}}
+{"kind":"respond","method":"_account/read","result":{"status":"ready","plan":{"kind":"chat","title":"Individual"},"budget":{"usagePercentage":20.0,"paygEnabled":false}}}

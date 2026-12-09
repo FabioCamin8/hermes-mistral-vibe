@@ -1,0 +1,24 @@
+{
+  "id": 5,
+  "jsonrpc": "2.0",
+  "result": {
+    "apiKey": {
+      "accessScope": "personal_and_shared",
+      "preview": "<dropped>",
+      "scope": "vibe"
+    },
+    "budget": {
+      "paygEnabled": false,
+      "resetAt": "2027-01-01T00:00:00Z",
+      "usagePercentage": 0.05285735466666667
+    },
+    "plan": {
+      "kind": "chat",
+      "name": "EDU",
+      "title": "Student"
+    },
+    "planOffer": null,
+    "rateLimitAction": null,
+    "status": "ready"
+  }
+}

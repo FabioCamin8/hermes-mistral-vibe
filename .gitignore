@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+# never commit Vibe homes, tokens or raw (unredacted) captures
+.vibe/
+**/vibehome*/
+phase0/raw/
+*.token
+.env
+*.egg-info/
