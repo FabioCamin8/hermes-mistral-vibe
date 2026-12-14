@@ -415,3 +415,20 @@ def test_tool_timeline_keeps_metadata_only():
         {"kind": "read", "duration_s": 0.0},  # a free-text title is never kept
     ]
     assert "private" not in json.dumps(timeline) and "secret" not in json.dumps(timeline)
+
+
+def test_renew_with_resume_id_reattaches_a_saved_session(make_spec, tmp_path):
+    options = _entries()[1]["result"]["configOptions"]
+    resume = {"kind": "respond", "method": "session/resume", "result": {"configOptions": options}}
+    session = PersistentSession(make_spec(_entries() + [resume]))
+    try:
+        with session.lock:
+            session.renew(resume_id="saved-7")
+            assert session.session_id == "saved-7"
+            assert session.prompt("User:\nnext").text == "OK"
+    finally:
+        session.close()
+    methods = _methods(tmp_path)
+    assert methods.count("session/resume") == 1 and methods.count("session/new") == 1
+    # the resumed session gets the same explicit config echoes as a new one (gate: cached decision)
+    assert methods[methods.index("session/resume") + 1] == "session/set_config_option"

@@ -209,14 +209,21 @@ class PersistentSession:
             raise TurnError(f"transport failure ({category})", category=category) from exc
         self._new_session(bridge)
 
-    def _new_session(self, bridge: dict[str, Any] | None) -> None:
-        """session/new, echoes, gate, prompt enabled: the per-session half of the open sequence."""
+    def _new_session(self, bridge: dict[str, Any] | None, resume_id: str | None = None) -> None:
+        """session/new (or session/resume of *resume_id*), echoes, gate, prompt enabled: the
+        per-session half of the open sequence."""
         spec, transport = self.spec, self.transport
         try:
-            created = transport.new_session(self._tmp.name, [bridge] if bridge is not None else [])
-            session_id = created.get("sessionId") if isinstance(created, dict) else None
+            servers = [bridge] if bridge is not None else []
+            if resume_id is None:
+                created = transport.new_session(self._tmp.name, servers)
+                session_id = created.get("sessionId") if isinstance(created, dict) else None
+            else:
+                created = transport.resume_session(resume_id, self._tmp.name, servers)
+                session_id = resume_id
             if not isinstance(session_id, str) or not session_id:
                 raise TurnError("session/new returned no session id")
+            created = created if isinstance(created, dict) else {}
             self.session_id = session_id
             transport.policy.set_expected_session(session_id)
             options = created.get("configOptions") if isinstance(created, dict) else None
@@ -285,10 +292,11 @@ class PersistentSession:
         proc = self.transport.proc
         return not self.closed and proc is not None and proc.poll() is None
 
-    def renew(self) -> None:
+    def renew(self, resume_id: str | None = None) -> None:
         """Swap in a fresh ACP session in the same process: no spawn, same checks as an open.
 
-        Used to hand a one-shot session (an auxiliary call) back as the spare. Caller holds
+        Used to hand a one-shot session (an auxiliary call) back as the spare; with *resume_id*,
+        to reattach a session Vibe saved before a restart (``session/resume``). Caller holds
         ``lock``. Any failure closes the process."""
         if not self.alive:
             raise TurnError("session process is not running", category="crash")
@@ -297,7 +305,7 @@ class PersistentSession:
             if old is not None:
                 self.transport.close_session(old)
             self.echoes = {}
-            self._new_session(_thaw_bridge(self.spec.bridge_server))
+            self._new_session(_thaw_bridge(self.spec.bridge_server), resume_id)
         except BaseException:
             self.close()
             raise

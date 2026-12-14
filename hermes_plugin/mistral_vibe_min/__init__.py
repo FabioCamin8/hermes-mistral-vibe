@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import contextvars
+import dataclasses
 import hashlib
 import importlib
 import json
@@ -816,6 +817,88 @@ def _render_delta(messages: list[Any]) -> str:
     return "\n\n".join(parts)
 
 
+def _continues(messages: list[Any], digests: list[str], previous: list[str]) -> bool:
+    """*messages* extend what Vibe already holds (*previous*) by Vibe's reply plus new messages."""
+    return (bool(previous) and len(messages) > len(previous) and digests[: len(previous)] == previous
+            and messages[len(previous)].get("role") == "assistant")
+
+
+def _resume_miss(saved: Any, spec_digest: str, tools_digest: str, messages: list[Any],
+                 digests: list[str]) -> str | None:
+    """Why a saved session cannot be resumed (None = it can); logged, never message text."""
+    if not saved:
+        return "none"
+    if saved.get("spec") != spec_digest:
+        return "spec"
+    if saved.get("tools") != tools_digest:
+        return "tools"
+    previous = saved.get("digests") or []
+    if _continues(messages, digests, previous):
+        return None
+    differ = next((i for i, (a, b) in enumerate(zip(previous, digests, strict=False)) if a != b), None)
+    return "history" if differ is None else f"history@{differ}"
+
+
+# Conversation -> the Vibe session holding it, so a restarted gateway resumes it (session/resume)
+# instead of resending the whole history. Hashes only: never message text or the session key.
+_STORE_LOCK = threading.Lock()
+_STORE_MAX = 64
+
+
+def _store_key(conversation_key: str) -> str:
+    return hashlib.sha256(conversation_key.encode()).hexdigest()[:32]
+
+
+def _spec_digest(spec: Any) -> str:
+    # Hermes runs user provider plugins from a fresh copy per process (runtime/provider-plugins/
+    # owned-<random>/), so the bridge script path changes on every restart: compare its file name.
+    bridge = spec.bridge_server and tuple(
+        (k, tuple(Path(a).name for a in v) if k == "args" else v) for k, v in spec.bridge_server)
+    return hashlib.sha256(repr(dataclasses.replace(spec, bridge_server=bridge)).encode()).hexdigest()[:16]
+
+
+def _store_path() -> Path:
+    return _hermes_home() / "cache" / "hmv-sessions.json"
+
+
+def _store_read(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _store_get(key: str) -> dict[str, Any] | None:
+    record = _store_read(_store_path()).get(key)
+    ok = isinstance(record, dict) and isinstance(record.get("session_id"), str) and isinstance(
+        record.get("digests"), list)
+    return record if ok else None
+
+
+def _store_put(key: str, record: dict[str, Any] | None) -> None:
+    path = _store_path()
+    with _STORE_LOCK:
+        data = _store_read(path)
+        if record is None and key not in data:
+            return
+        if record is None:
+            data.pop(key, None)
+        else:
+            data[key] = {**record, "ts": round(time.time())}
+        records = [(k, v) for k, v in data.items() if isinstance(v, dict)]
+        data = dict(sorted(records, key=lambda item: item[1].get("ts", 0))[-_STORE_MAX:])
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, sort_keys=True)
+            tmp.replace(path)
+        except OSError:
+            pass
+
+
 def _completion_from_reply(text: str, usage: dict[str, Any], model: str) -> Any:
     from types import SimpleNamespace
 
@@ -1111,19 +1194,22 @@ class VibeClient:
         began = time.monotonic()
         digests = [_message_digest(m) for m in messages]
         tools_digest = _tools_digest(tools, tool_choice)
-        state, reason, text = conv.state, None, ""
-        previous = state.get("digests") or []
+        store_key, spec_digest = _store_key(conv.key), _spec_digest(spec)
+        state, reason, text, resume_id, miss = conv.state, None, "", None, None
         if conv.session is None:
             reason = "new"
+            saved = _store_get(store_key)
+            miss = _resume_miss(saved, spec_digest, tools_digest, messages, digests)
+            if miss is None:
+                resume_id, text = saved.get("session_id"), _render_delta(messages[len(saved["digests"]) + 1:])
         elif not conv.session.alive:
             reason = "dead"
         elif state.get("spec") != spec or state.get("tools") != tools_digest:
             reason = "config"
-        elif (len(messages) <= len(previous) or digests[: len(previous)] != previous
-              or messages[len(previous)].get("role") != "assistant"):
+        elif not _continues(messages, digests, state.get("digests") or []):
             reason = "history"  # edited, retried or compressed history: Vibe's copy no longer matches
         else:
-            text = _render_delta(messages[len(previous) + 1 :])
+            text = _render_delta(messages[len(state["digests"]) + 1 :])
             reason = None if text else "empty_delta"
         try:
             if reason is None:
@@ -1131,30 +1217,53 @@ class VibeClient:
             else:
                 state.clear()
                 mode = pool.open_session(conv, spec)
-                text = _format_messages_as_prompt(
-                    messages, model=model, tools=tools, tool_choice=tool_choice)
+                if isinstance(resume_id, str) and text and self._resumed(conv, resume_id):
+                    mode, reason = f"{mode}+resume", "resumed"
+                else:
+                    if resume_id is not None:
+                        reason = "resume_failed"
+                        if not conv.session.alive:
+                            mode = pool.open_session(conv, spec)
+                    text = _format_messages_as_prompt(
+                        messages, model=model, tools=tools, tool_choice=tool_choice)
             session = conv.session
             ready = time.monotonic()
             reply = self._prompt_cancellable(session, text, timeout)
         except BaseException as exc:
             pool.discard(conv)  # never reuse a session whose open or turn failed
+            _store_put(store_key, None)
             _persist_log(event="completion_failed", error=type(exc).__name__,
                          reason=getattr(exc, "gate_reason", None) or getattr(exc, "category", None))
             raise
         if reply.stop_reason == "cancelled":
             # Vibe holds a half turn Hermes will not replay: the next turn opens a fresh session.
             state.clear()
+            _store_put(store_key, None)
             _persist_log(event="cancelled", mode=mode, prompt_s=round(reply.prompt_s, 2))
             return reply
         state.update(spec=spec, tools=tools_digest, digests=digests)
+        _store_put(store_key, {"session_id": session.session_id, "spec": spec_digest, "tools": tools_digest,
+                               "digests": digests})
         self._note_gate(reply)
-        _persist_log(event="completion", mode=mode, reason=reason, n_msgs=len(messages),
+        _persist_log(event="completion", mode=mode, reason=reason, resume_miss=miss, n_msgs=len(messages),
                      prompt_chars=len(text), setup_s=round(ready - began, 2),
                      prompt_s=round(reply.prompt_s, 2),
                      ttft_s=None if reply.ttft_s is None else round(reply.ttft_s, 2),
                      tokens={k: v for k, v in reply.usage.items() if isinstance(v, (int, float))},
                      **_tools_field(reply), **pool.stats())
         return reply
+
+    @staticmethod
+    def _resumed(conv: Any, resume_id: str) -> bool:
+        """Reattach the conversation's Vibe session saved before a restart; False = use a fresh one."""
+        try:
+            with conv.session.lock:
+                conv.session.renew(resume_id=resume_id)
+            return True
+        except Exception as exc:  # renew closed the process; the caller opens another
+            _persist_log(event="resume_failed", error=type(exc).__name__,
+                         reason=getattr(exc, "gate_reason", None) or getattr(exc, "category", None))
+            return False
 
     def _auxiliary_turn(self, pool: Any, spec: Any, model: str, messages: list[dict[str, Any]],
                         tools: Any, tool_choice: Any, timeout: Any) -> Any:

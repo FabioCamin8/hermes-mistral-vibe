@@ -484,6 +484,13 @@ class AcpTransport:
         self._raise_if_dead()
         return self._client.close_session(session_id)
 
+    def resume_session(self, session_id: str, cwd: str, mcp_servers: list[dict[str, Any]]) -> dict[str, Any]:
+        """ACP ``session/resume``: reattach a session Vibe saved, in this process (non-billable)."""
+        self._raise_if_dead()
+        return self._client.request(
+            "session/resume", {"sessionId": session_id, "cwd": cwd, "mcpServers": mcp_servers}
+        )
+
     def cancel(self, session_id: str) -> None:
         """ACP ``session/cancel`` (a notification): the running prompt ends with stopReason cancelled."""
         self._client.notify("session/cancel", {"sessionId": session_id})

@@ -2,6 +2,7 @@ import dataclasses
 import importlib.util
 import json
 import os
+import stat
 import sys
 import threading
 import time
@@ -618,10 +619,13 @@ def test_session_spec_carries_the_bridge_and_explicit_model(plugin: Any, monkeyp
 
 class _FakeSession:
     opened = 0
+    resume_fails = False
 
     def __init__(self, spec: Any) -> None:
         type(self).opened += 1
         self.spec = spec
+        self.session_id = f"vibe-session-{type(self).opened}"
+        self.resumed: list[str] = []
         self.lock = threading.Lock()
         self.prompts: list[str] = []
         self.closed = False
@@ -662,8 +666,14 @@ class _FakeSession:
             self.block.set()
         return True
 
-    def renew(self) -> None:
+    def renew(self, resume_id: str | None = None) -> None:
+        if resume_id is not None and self.resume_fails:
+            self.closed = True
+            raise RuntimeError("transport failure (session not found)")
         self.prompts = []
+        if resume_id is not None:
+            self.resumed.append(resume_id)
+            self.session_id = resume_id
 
     def close(self) -> None:
         self.closed = True
@@ -821,6 +831,57 @@ def test_completion_log_carries_tool_metadata(persist: Any, monkeypatch: Any) ->
                                                                  ("user", "remember")))
     log = [json.loads(line) for line in (home / "logs" / "hmv-persist.log").read_text().splitlines()]
     assert "tools" not in log[0] and log[-1]["tools"][0]["name"] == "hmv_bridge_memory"
+
+
+def _restart(pools: list[Any]) -> None:
+    """What a gateway restart leaves behind: no pool, only the profile's files."""
+    for pool in pools:
+        pool.shutdown()
+    pools.clear()
+
+
+def test_restart_resumes_the_vibe_session_and_sends_only_the_delta(persist: Any, monkeypatch: Any) -> None:
+    module, client, pools, home = persist
+    history = _turns(("user", "hi"))
+    client._create_chat_completion(model=_MODEL, messages=history)
+    first_id = _session_of(pools).session_id
+    _restart(pools)
+    entry = module._bridge_entry()  # Hermes runs the plugin from a new copy after each restart
+    moved = {**entry, "args": ["/runtime/owned-x/mistral-vibe-acp/" + Path(entry["args"][0]).name]}
+    monkeypatch.setattr(module, "_bridge_entry", lambda: moved)
+    history += _turns(("assistant", "reply 1"), ("user", "after the restart"))
+    client._create_chat_completion(model=_MODEL, messages=history)
+    session = _session_of(pools)
+    assert session.resumed == [first_id] and session.prompts == ["User:\nafter the restart"]
+    log = [json.loads(line) for line in (home / "logs" / "hmv-persist.log").read_text().splitlines()]
+    assert (log[-1]["mode"], log[-1]["reason"]) == ("cold+resume", "resumed")
+    stored = json.loads((home / "cache" / "hmv-sessions.json").read_text())
+    (key, record), = stored.items()
+    assert len(key) == 32 and set(key) <= set("0123456789abcdef")  # the conversation id is hashed
+    assert set(record) == {"session_id", "spec", "tools", "digests", "ts"}
+    assert "restart" not in json.dumps(stored)  # never message text
+    assert stat.S_IMODE((home / "cache" / "hmv-sessions.json").stat().st_mode) == 0o600
+
+
+def test_restart_with_changed_history_or_failed_resume_sends_the_full_prompt(
+    persist: Any, monkeypatch: Any
+) -> None:
+    module, client, pools, home = persist
+    client._create_chat_completion(model=_MODEL, messages=_turns(("user", "hi")))
+    _restart(pools)
+    edited = _turns(("user", "hi, edited"), ("assistant", "reply 1"), ("user", "next"))
+    client._create_chat_completion(model=_MODEL, messages=edited)
+    assert _session_of(pools).resumed == [] and _session_of(pools).prompts == ["FULL:hi, edited|reply 1|next"]
+    log = [json.loads(line) for line in (home / "logs" / "hmv-persist.log").read_text().splitlines()]
+    assert log[-1]["resume_miss"] == "history@0"  # the edited first message
+    _restart(pools)
+    monkeypatch.setattr(_FakeSession, "resume_fails", True)
+    edited += _turns(("assistant", "reply 1"), ("user", "more"))
+    client._create_chat_completion(model=_MODEL, messages=edited)
+    assert _session_of(pools).prompts == ["FULL:hi, edited|reply 1|next|reply 1|more"]
+    log = [json.loads(line) for line in (home / "logs" / "hmv-persist.log").read_text().splitlines()]
+    assert [e["event"] for e in log[-2:]] == ["resume_failed", "completion"]
+    assert log[-1]["reason"] == "resume_failed"
 
 
 def test_marker_prefix_len_holds_back_only_a_possible_tag_start(plugin: Any) -> None:
