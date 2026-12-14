@@ -118,6 +118,7 @@ class PersistentSession:
         self.closed = False
         self.session_id: str | None = None
         self.echoes: dict[str, Any] = {}
+        self.gate: AccountGate | None = None
         self.fingerprint_path = spec.vibe_home.parent / ".hmv-identity-fingerprint"
         self._tmp = tempfile.TemporaryDirectory(prefix="hmv-session-")
         bridge = _thaw_bridge(spec.bridge_server)
@@ -150,6 +151,17 @@ class PersistentSession:
             auth = transport.auth_status()
             if not isinstance(auth, dict) or auth.get("authenticated") is not True:
                 raise TurnError("not signed in: _auth/status did not report authenticated")
+        except TurnError:
+            raise
+        except (AcpError, OSError, RuntimeError, ValueError) as exc:
+            category = classify_failure(str(exc))
+            raise TurnError(f"transport failure ({category})", category=category) from exc
+        self._new_session(bridge)
+
+    def _new_session(self, bridge: dict[str, Any] | None) -> None:
+        """session/new, echoes, gate, prompt enabled: the per-session half of the open sequence."""
+        spec, transport = self.spec, self.transport
+        try:
             created = transport.new_session(self._tmp.name, [bridge] if bridge is not None else [])
             session_id = created.get("sessionId") if isinstance(created, dict) else None
             if not isinstance(session_id, str) or not session_id:
@@ -179,13 +191,16 @@ class PersistentSession:
                         f"config echo mismatch for {config_id}: expected {expected!r}",
                         gate_reason="config_echo_mismatch",
                     )
-            try:
-                self._stored_fingerprint = load_fingerprint(self.fingerprint_path)
-            except (ValueError, OSError) as exc:
-                raise TurnError("stored account fingerprint invalid", gate_reason="account_changed") from exc
-            self.gate = AccountGate(
-                self._read_account, stored_fingerprint=self._stored_fingerprint, clock=self._clock
-            )
+            if getattr(self, "gate", None) is None:
+                try:
+                    self._stored_fingerprint = load_fingerprint(self.fingerprint_path)
+                except (ValueError, OSError) as exc:
+                    raise TurnError(
+                        "stored account fingerprint invalid", gate_reason="account_changed"
+                    ) from exc
+                self.gate = AccountGate(
+                    self._read_account, stored_fingerprint=self._stored_fingerprint, clock=self._clock
+                )
             self.decision = self._require_gate()
             transport.enable_prompt()
         except TurnError:
@@ -217,6 +232,29 @@ class PersistentSession:
     def alive(self) -> bool:
         proc = self.transport.proc
         return not self.closed and proc is not None and proc.poll() is None
+
+    def renew(self) -> None:
+        """Swap in a fresh ACP session in the same process: no spawn, same checks as an open.
+
+        Used to hand a one-shot session (an auxiliary call) back as the spare. Caller holds
+        ``lock``. Any failure closes the process."""
+        if not self.alive:
+            raise TurnError("session process is not running", category="crash")
+        old, self.session_id = self.session_id, None
+        try:
+            if old is not None:
+                self.transport.close_session(old)
+            self.echoes = {}
+            self._new_session(_thaw_bridge(self.spec.bridge_server))
+        except BaseException:
+            self.close()
+            raise
+        self.opened_at = self.last_used = self._clock()
+
+    def cached_account(self) -> tuple[dict[str, Any], dict[str, Any], float] | None:
+        """The gate's last identity/account reads and their age in seconds (no ACP call)."""
+        gate = self.gate
+        return None if gate is None else gate.cached()
 
     @property
     def gate_age(self) -> float:
@@ -318,19 +356,24 @@ class Conversation:
 class SessionPool:
     """Conversations -> persistent sessions, plus one pre-warmed spare.
 
-    At most ``max_sessions`` conversation processes plus one spare exist. A
-    reaper thread closes conversations idle for ``idle_s``, refreshes the gate of
-    idle sessions older than ``gate_refresh_s``, recycles a spare older than
-    ``spare_max_age_s`` and rebuilds the spare. ``shutdown`` closes everything
-    (busy sessions as soon as their turn ends).
+    At most ``max_sessions`` conversation processes plus one spare exist; a new
+    conversation waits up to ``full_wait_s`` for a slot when all are busy. A session
+    that needs a spare waits for one being built instead of starting a second cold
+    process. ``borrow`` lends the spare for a one-shot call (Hermes' auxiliary
+    calls) and takes it back with a fresh ACP session. A reaper thread closes
+    conversations idle for ``idle_s``, refreshes the gate of idle sessions older
+    than ``gate_refresh_s``, recycles a spare older than ``spare_max_age_s`` and
+    rebuilds the spare. ``shutdown`` closes everything (busy sessions as soon as
+    their turn ends).
     """
 
     def __init__(
         self,
         *,
-        max_sessions: int = 2,
+        max_sessions: int = 3,
         spare: bool = True,
         idle_s: float = 600.0,
+        full_wait_s: float = 30.0,
         spare_max_age_s: float = 3600.0,
         gate_refresh_s: float = 240.0,
         reap_interval_s: float = 15.0,
@@ -340,15 +383,19 @@ class SessionPool:
     ) -> None:
         self.max_sessions = max(1, int(max_sessions))
         self.spare_enabled = spare
-        self.idle_s, self.spare_max_age_s = idle_s, spare_max_age_s
+        self.idle_s, self.spare_max_age_s, self.full_wait_s = idle_s, spare_max_age_s, full_wait_s
         self.gate_refresh_s, self.reap_interval_s = gate_refresh_s, reap_interval_s
         self._factory, self._clock = factory, clock
         self._on_event = on_event or (lambda **_: None)
         self._lock = threading.Lock()
+        self._changed = threading.Condition(self._lock)  # spare ready/failed, conversation released
         self._conversations: dict[str, Conversation] = {}
         self._spare: PersistentSession | None = None
         self._spare_spec: SessionSpec | None = None
         self._spare_building = False
+        self._building_spec: SessionSpec | None = None
+        self._spare_lent = 0  # spares out on an auxiliary call: they come back renewed
+        self._spare_renewing = 0  # of those, the ones whose call is done and are being renewed
         self._closed = False
         self._stop = threading.Event()
         self._reaper: threading.Thread | None = None
@@ -380,6 +427,7 @@ class SessionPool:
         with self._lock:
             self._closed = True
             self._stop.set()
+            self._changed.notify_all()
             spare, self._spare = self._spare, None
             idle = [c for c in self._conversations.values() if not c.busy]
             for conv in idle:
@@ -404,18 +452,25 @@ class SessionPool:
         every existing one is busy.
         """
         evicted: PersistentSession | None = None
+        deadline = time.monotonic() + self.full_wait_s
         with self._lock:
-            if self._closed:
-                raise PoolFull("pool is shut down")
-            conv = self._conversations.get(key)
-            if conv is None:
-                if len(self._conversations) >= self.max_sessions:
-                    idle = [c for c in self._conversations.values() if not c.busy]
-                    if not idle:
-                        raise PoolFull("all sessions busy")
+            while True:
+                if self._closed:
+                    raise PoolFull("pool is shut down")
+                conv = self._conversations.get(key)
+                if conv is not None or len(self._conversations) < self.max_sessions:
+                    break
+                idle = [c for c in self._conversations.values() if not c.busy]
+                if idle:
                     oldest = min(idle, key=lambda c: c.last_used)
                     self._conversations.pop(oldest.key)
                     evicted = oldest.session
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise PoolFull("all sessions busy")
+                self._changed.wait(remaining)  # a busy conversation finishing frees a slot
+            if conv is None:
                 conv = Conversation(key, last_used=self._clock())
                 self._conversations[key] = conv
             conv.busy = True
@@ -433,6 +488,7 @@ class SessionPool:
                 drop = self._closed or self._conversations.get(key) is not conv
                 if self._closed:
                     self._conversations.pop(key, None)
+                self._changed.notify_all()
             if drop and conv.session is not None:
                 conv.session.close()
                 conv.session = None
@@ -442,20 +498,74 @@ class SessionPool:
         if conv.session is not None:
             conv.session.close()
             conv.session = None
-        with self._lock:
-            spare = self._spare if self._spare is not None and self._spare_spec == spec else None
-            if spare is not None:
-                self._spare = None
-            self._spare_spec = spec
+        session = self._take_spare(spec, wait_s=spec.timeout)
         mode = "spare"
-        if spare is None or not spare.alive:
-            if spare is not None:
-                spare.close()
+        if session is None:
             mode = "cold"
-            spare = self._factory(spec)
-        conv.session = spare
+            session = self._factory(spec)
+        conv.session = session
         self._ensure_spare()
         return mode
+
+    @contextmanager
+    def borrow(self, spec: SessionSpec) -> Iterator[tuple[PersistentSession, str]]:
+        """Lend a session for ONE call (e.g. a summary): the spare if there is one, else cold.
+
+        Afterwards the process goes back as the spare with a fresh ACP session (``renew``),
+        so nothing of the call leaks into later use; a failed call closes it."""
+        with self._lock:
+            if self._closed:
+                raise PoolFull("pool is shut down")
+        session = self._take_spare(spec, wait_s=spec.timeout)
+        mode = "spare"
+        if session is None:
+            mode = "cold"
+            session = self._factory(spec)
+        with self._lock:
+            self._spare_lent += 1
+        ok = False
+        try:
+            yield session, mode
+            ok = True
+        finally:
+            if ok and session.alive:
+                with self._lock:
+                    self._spare_renewing += 1  # before the thread runs, so a taker right away waits
+                threading.Thread(
+                    target=self._take_back, args=(session,), name="hmv-session-renew", daemon=True
+                ).start()
+            else:
+                session.close()
+                with self._lock:
+                    self._spare_lent -= 1
+                self._ensure_spare()
+
+    def account_snapshot(self, max_age_s: float) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """Identity + account from a live session's gate (no process start), or None.
+
+        Prefers a read at most *max_age_s* old; otherwise refreshes one idle session."""
+        with self._lock:
+            sessions = [self._spare] + [c.session for c in self._conversations.values()]
+            idle = {id(c.session) for c in self._conversations.values() if not c.busy}
+            idle.add(id(self._spare))
+        live = [x for x in sessions if x is not None and x.alive]
+        for session in live:
+            cached = session.cached_account()
+            if cached is not None and cached[2] <= max_age_s:
+                return cached[0], cached[1]
+        for session in live:
+            if id(session) not in idle or not session.lock.acquire(blocking=False):
+                continue
+            try:
+                session.refresh_gate()
+                cached = session.cached_account()
+            except Exception:
+                cached = None
+            finally:
+                session.lock.release()
+            if cached is not None:
+                return cached[0], cached[1]
+        return None
 
     def discard(self, conv: Conversation) -> None:
         """Close *conv*'s session (after a failure or a history mismatch)."""
@@ -464,6 +574,32 @@ class SessionPool:
             conv.session = None
 
     # -- spare / reaper -----------------------------------------------------------------------
+    def _take_spare(self, spec: SessionSpec, *, wait_s: float) -> PersistentSession | None:
+        """Hand out the spare if it matches *spec*; wait for one being built for *spec*."""
+        deadline = time.monotonic() + wait_s
+        stale: list[PersistentSession] = []
+        taken: PersistentSession | None = None
+        with self._lock:
+            self._spare_spec = spec  # the shape the next spare is built for
+            while not self._closed:
+                spare = self._spare
+                if spare is not None:
+                    self._spare = None
+                    if spare.spec == spec and spare.alive:
+                        taken = spare
+                        break
+                    stale.append(spare)
+                # a spare being built or renewed is seconds away: cheaper than a cold start
+                if not ((self._spare_building and self._building_spec == spec) or self._spare_renewing):
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._changed.wait(remaining)
+        for session in stale:
+            session.close()
+        return taken
+
     def _ensure_spare(self) -> None:
         with self._lock:
             if (
@@ -471,11 +607,12 @@ class SessionPool:
                 or self._closed
                 or self._spare is not None
                 or self._spare_building
+                or self._spare_lent
                 or self._spare_spec is None
             ):
                 return
             self._spare_building = True
-            spec = self._spare_spec
+            spec = self._building_spec = self._spare_spec
         threading.Thread(
             target=self._build_spare, args=(spec,), name="hmv-session-spare", daemon=True
         ).start()
@@ -494,18 +631,48 @@ class SessionPool:
         finally:
             with self._lock:
                 self._spare_building = False
-                keep = (
-                    session is not None
-                    and not self._closed
-                    and self._spare is None
-                    and self._spare_spec == spec
-                )
-                if keep:
-                    self._spare = session
+                self._building_spec = None
+                keep = self._offer_spare_locked(session, spec)
         if session is not None and not keep:
             session.close()
         elif session is not None:
             self._on_event(event="spare_ready", setup_s=round(self._clock() - began, 2))
+
+    def _offer_spare_locked(self, session: PersistentSession | None, spec: SessionSpec) -> bool:
+        """Install *session* as the spare if the slot is free and the shape still wanted."""
+        keep = (
+            session is not None
+            and not self._closed
+            and self._spare is None
+            and self._spare_spec == spec
+        )
+        if keep:
+            self._spare = session
+        self._changed.notify_all()
+        return keep
+
+    def _take_back(self, session: PersistentSession) -> None:
+        """A lent session comes back as the spare with a fresh ACP session."""
+        began = self._clock()
+        keep = False
+        try:
+            with session.lock:
+                session.renew()
+        except Exception as exc:
+            self._on_event(event="renew_failed", error=type(exc).__name__)
+        else:
+            with self._lock:
+                keep = self._offer_spare_locked(session, session.spec)
+        finally:
+            with self._lock:
+                self._spare_lent -= 1
+                self._spare_renewing -= 1
+                self._changed.notify_all()
+        if keep:
+            self._on_event(event="spare_renewed", setup_s=round(self._clock() - began, 2))
+        else:
+            session.close()
+            self._ensure_spare()
 
     def _reap_loop(self) -> None:
         while not self._stop.wait(self.reap_interval_s):

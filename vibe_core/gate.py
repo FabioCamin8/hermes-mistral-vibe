@@ -260,6 +260,13 @@ class AccountGate:
                 self._stored_fingerprint = decision.fingerprint
             return decision
 
+    def cached(self) -> tuple[dict, dict, float] | None:
+        """``(identity, account, age_s)`` of the last successful read, or None (no read)."""
+        with self._condition:
+            if self._last_success is None or self._identity is None or self._account is None:
+                return None
+            return dict(self._identity), dict(self._account), self._clock() - self._last_success
+
     @contextmanager
     def turn(self) -> Iterator[GateDecision]:
         decision = self.check()

@@ -81,7 +81,8 @@ hermes -p <profile> chat -q "<prompt>" --oneshot -Q \
 The model is set explicitly per session (Vibe otherwise shares the
 last-used model across processes that share a `VIBE_HOME` — another reason
 each profile keeps its own). `/usage` reports the Vibe subscription window
-for the signed-in account.
+for the signed-in account; with persistent sessions it is read from a warm
+session (data at most five minutes old) instead of starting `vibe-acp`.
 
 ## Persistent sessions (faster turns)
 
@@ -90,7 +91,7 @@ Off by default. Add to the profile's `.env`:
 ```bash
 HMV_PERSIST=1
 # optional
-HMV_PERSIST_MAX_SESSIONS=2   # conversations kept warm (plus one spare)
+HMV_PERSIST_MAX_SESSIONS=3   # conversations kept warm (plus one spare)
 HMV_PERSIST_IDLE_S=600       # close a conversation's process after this idle time
 HMV_PERSIST_MODEL=<model>    # model to pre-warm (default: the profile's model.default)
 ```
@@ -101,15 +102,27 @@ ones send only what Hermes appended (the new user message or tool results),
 so history, compaction and prompt cache stay in Vibe. A conversation gets a
 fresh session with the full prompt when its history no longer matches what
 was sent (edit, retry, Hermes compression), when the toolset changes, or
-after a failed turn. Hermes' auxiliary calls (titles, summaries) use the
-per-turn path. In the gateway a spare session is pre-warmed when the plugin
-loads, so a new conversation's first turn is warm too; a plugin update
-retires the previous version's processes. Turn metadata (never text) is
+after a failed turn. Hermes' auxiliary calls (titles, summaries) borrow the
+warm spare, which then gets a fresh ACP session in the same process. In the
+gateway a spare session is pre-warmed when the plugin loads, so a new
+conversation's first turn is warm too; a turn that arrives while the spare is
+still starting waits for it rather than starting a second process. When all
+conversations are busy a new one waits up to 30 s for one to finish, otherwise
+the least recently used idle one is closed. A plugin update retires the
+previous version's processes.
+
+`vibe-acp` runs from a read-only install that has no bytecode cache, so every
+start recompiled Vibe; the plugin points `PYTHONPYCACHEPREFIX` at a private
+cache (`$XDG_CACHE_HOME/hermes-mistral-vibe/pycache`, or `HMV_PYCACHE_DIR`),
+used only when it is a directory owned by the Hermes user and not writable by
+others. The tool bridge loads Hermes' memory store in the background, so Vibe's
+tool discovery does not wait for it. Turn metadata (never text) is
 logged to `<profile>/logs/hmv-persist.log`.
 
 Measured on one host (DeepSeek flash, through the Hermes gateway API): next
 turns 0.9–1.2 s, first turn of a new conversation 1.7 s from the spare, a
-bridge tool turn 7.3 s; cold start ~15 s when no spare is ready.
+compression summary 4–8 s on the spare; a cold session start ~8 s when no
+spare is ready (13 s before the bytecode cache).
 
 ## Known limits
 
@@ -126,6 +139,11 @@ bridge tool turn 7.3 s; cold start ~15 s when no spare is ready.
   plugin refuses to run against other agent versions.
 - **No streaming:** Hermes does not stream `acp://` providers; replies arrive
   whole.
+- **Short compressions can be refused by Hermes.** Hermes quotes every user
+  message of the compacted region verbatim (up to ~6K tokens) next to the
+  summary, so a short region made mostly of user text cannot shrink and is
+  kept unchanged, whatever the model writes. It does not happen once the
+  region is larger than that quote.
 - **Policy claim, stated honestly:** documented mechanism, one seat per
   person. No broader compliance is claimed; open questions are tracked with
   the maintainer.

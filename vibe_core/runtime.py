@@ -6,6 +6,7 @@ import atexit
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import time
 from collections.abc import Mapping
@@ -37,7 +38,38 @@ _ALLOWED_ENV = {
 # `extra` may only carry names from the same closed allowlist as `base`, plus
 # GIT_PYTHON_GIT_EXECUTABLE: the existing callers (acp_driver, d3_run) pre-set it
 # to /usr/bin/git because Vibe sets then pops it around its GitPython import.
-_ALLOWED_EXTRA_ENV = _ALLOWED_ENV | {"GIT_PYTHON_GIT_EXECUTABLE"}
+_ALLOWED_EXTRA_ENV = _ALLOWED_ENV | {"GIT_PYTHON_GIT_EXECUTABLE", "PYTHONPYCACHEPREFIX"}
+
+
+def bytecode_cache_dir(base: Mapping[str, str] | None = None) -> str | None:
+    """A private, writable bytecode cache for the stock ``vibe-acp`` (``PYTHONPYCACHEPREFIX``).
+
+    A root-owned install (``/opt/mistral-vibe``) has no ``__pycache__`` the child may write, so
+    every start recompiles Vibe from source (~5 s of a ~10 s ``initialize``). Python keys each
+    cached file on its source's mtime and size, so a Vibe upgrade simply misses and refills it.
+    ``HMV_PYCACHE_DIR`` overrides the default ``$XDG_CACHE_HOME`` (or ``~/.cache``)
+    ``/hermes-mistral-vibe/pycache``. Cached bytecode runs as this user, so the directory must be
+    ours and not group/other-writable; otherwise None (no cache, never someone else's bytecode).
+    """
+    base = os.environ if base is None else base
+    raw = (base.get("HMV_PYCACHE_DIR") or "").strip()
+    if not raw:
+        root = (base.get("XDG_CACHE_HOME") or "").strip()
+        if not root:
+            home = (base.get("HOME") or "").strip()
+            if not home:
+                return None
+            root = os.path.join(home, ".cache")
+        raw = os.path.join(root, "hermes-mistral-vibe", "pycache")
+    path = os.path.abspath(os.path.expanduser(raw))
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        info = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        return None
+    return path
 
 
 def scrub_env(

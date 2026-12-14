@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -207,13 +208,97 @@ def test_pool_reuses_a_conversation_and_uses_the_spare(make_spec):
         pool.shutdown()
 
 
-def test_pool_full_when_every_conversation_is_busy(make_spec):
-    pool = SessionPool(max_sessions=1, spare=False, reap_interval_s=3600)
+def test_pool_full_waits_for_a_busy_conversation_then_gives_up(make_spec):
+    pool = SessionPool(max_sessions=1, spare=False, reap_interval_s=3600, full_wait_s=0.2)
     try:
         with pool.conversation("a"):
+            began = time.monotonic()
             with pytest.raises(PoolFull):
                 with pool.conversation("b"):
                     pass
+            assert time.monotonic() - began >= 0.2
+        pool.full_wait_s = 5.0
+        holding, release = threading.Event(), threading.Event()
+
+        def hold():
+            with pool.conversation("a"):
+                holding.set()
+                release.wait(5)
+
+        worker = threading.Thread(target=hold)
+        worker.start()
+        assert holding.wait(5)
+        threading.Timer(0.3, release.set).start()
+        began = time.monotonic()
+        with pool.conversation("b"):  # gets the slot as soon as "a" is released (and evicted)
+            waited = time.monotonic() - began
+        worker.join(5)
+        assert 0.2 <= waited < 5.0 and pool.stats()["conversations"] == 1
+    finally:
+        pool.shutdown()
+
+
+def test_open_waits_for_the_spare_being_built_instead_of_a_cold_start(make_spec):
+    built = []
+
+    def slow_factory(spec):
+        time.sleep(0.5)
+        built.append(spec)
+        return PersistentSession(spec)
+
+    pool = SessionPool(reap_interval_s=3600, factory=slow_factory)
+    spec = make_spec()
+    try:
+        pool.prewarm(spec)  # build in flight
+        with pool.conversation("a") as conv:
+            assert pool.open_session(conv, spec) == "spare"
+            assert len(built) == 1  # no second process was started for this turn
+    finally:
+        pool.shutdown()
+
+
+def test_borrow_lends_the_spare_and_takes_it_back_with_a_fresh_session(make_spec, tmp_path):
+    events = []
+    pool = SessionPool(reap_interval_s=3600, on_event=lambda **e: events.append(e))
+    spec = make_spec()
+    try:
+        pool.prewarm(spec)
+        assert _wait(lambda: pool.stats()["spare"] == 1)
+        pid = pool._spare.transport.proc.pid
+        with pool.borrow(spec) as (session, mode):
+            assert mode == "spare" and pool.stats()["spare"] == 0
+            with session.lock:
+                assert session.prompt("User:\nsummarize this").text == "OK"
+        with pool.borrow(spec) as (again, mode):  # right away: waits for the renew, not a cold start
+            assert mode == "spare" and again is session
+        assert _wait(lambda: pool.stats()["spare"] == 1)
+        assert pool._spare is session and session.transport.proc.pid == pid  # same process
+        methods = _methods(tmp_path)
+        assert methods.count("initialize") == 1  # no new process was started
+        assert methods.count("session/close") == 2 and methods.count("session/new") == 3
+        assert [e["event"] for e in events].count("spare_renewed") == 2
+        with pytest.raises(RuntimeError):
+            with pool.borrow(spec) as (failed, _):
+                raise RuntimeError("summary failed")
+        assert not failed.alive  # a failed call never goes back as the spare
+        assert _wait(lambda: pool.stats()["spare"] == 1)
+    finally:
+        pool.shutdown()
+
+
+def test_account_snapshot_uses_the_gate_cache_then_refreshes_an_idle_session(make_spec, tmp_path):
+    pool = SessionPool(reap_interval_s=3600)
+    spec = make_spec()
+    try:
+        assert pool.account_snapshot(300) is None  # no session: never starts one
+        pool.prewarm(spec)
+        assert _wait(lambda: pool.stats()["spare"] == 1)
+        before = len(_methods(tmp_path))
+        identity, account = pool.account_snapshot(300)
+        assert identity["id"] == "user-fake-1" and account["budget"]["usagePercentage"] == 20.0
+        assert len(_methods(tmp_path)) == before  # served from the cache, no ACP call
+        pool.account_snapshot(-1)  # too old: re-read on the idle spare
+        assert _methods(tmp_path)[before:] == ["_identity/read", "_account/read"]
     finally:
         pool.shutdown()
 

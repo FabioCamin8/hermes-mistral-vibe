@@ -59,7 +59,7 @@ from .acp import AcpClient, AcpError
 from .failures import classify_failure
 from .gate import AccountGate, GateRefused, load_fingerprint, save_fingerprint
 from .profiles import BRIDGE_TOOL_NAMES, HOOK_SCRIPT, write_profile
-from .runtime import scrub_env
+from .runtime import bytecode_cache_dir, scrub_env
 
 DEFAULT_MODEL = "deepseek-v4-1-flash-1017"
 DEFAULT_TIMEOUT = 300.0
@@ -396,11 +396,11 @@ class AcpTransport:
             raise ValueError("command argv must not be empty")
         self.command = argv
         self.timeout = float(timeout)
-        env = scrub_env(
-            os.environ,
-            vibe_home=str(vibe_home),
-            extra={"GIT_PYTHON_GIT_EXECUTABLE": os.environ.get("GIT_PYTHON_GIT_EXECUTABLE", "/usr/bin/git")},
-        )
+        extra = {"GIT_PYTHON_GIT_EXECUTABLE": os.environ.get("GIT_PYTHON_GIT_EXECUTABLE", "/usr/bin/git")}
+        pycache = bytecode_cache_dir()
+        if pycache is not None:
+            extra["PYTHONPYCACHEPREFIX"] = pycache
+        env = scrub_env(os.environ, vibe_home=str(vibe_home), extra=extra)
         self.policy = policy if policy is not None else TurnPolicy()
         setter = getattr(self.policy, "set_notifications_provider", None)
         if callable(setter):

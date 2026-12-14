@@ -954,6 +954,9 @@ class _FakeSession:
         return SimpleNamespace(text=f"reply {len(self.prompts)}", gate=gate, prompt_s=0.1, ttft_s=0.05,
                                usage={"inputTokens": 100, "outputTokens": 3, "cachedReadTokens": 90})
 
+    def renew(self) -> None:
+        self.prompts = []
+
     def close(self) -> None:
         self.closed = True
 
@@ -1048,21 +1051,51 @@ def test_persist_failed_turn_discards_the_session(persist: Any) -> None:
     assert _session_of(pools).prompts == ["FULL:hi|reply 1|again"]
 
 
-def test_persist_off_auxiliary_or_no_session_id_use_per_turn_path(persist: Any, monkeypatch: Any) -> None:
+def test_persist_off_or_no_session_id_use_per_turn_path(persist: Any, monkeypatch: Any) -> None:
     module, client, pools, home = persist
     calls = []
     monkeypatch.setattr(module.ACPClient, "_create_chat_completion",
                         lambda self, **kw: calls.append(kw) or "TURN", raising=False)
     assert client._create_chat_completion(model="acp", messages=[]) == "TURN"
-    monkeypatch.setattr(module, "_in_auxiliary_call", lambda: True)
-    assert client._create_chat_completion(model=_MODEL, messages=_turns(("user", "title?"))) == "TURN"
-    monkeypatch.setattr(module, "_in_auxiliary_call", lambda: False)
     monkeypatch.setattr(module, "_conversation_id", lambda: "")
     assert client._create_chat_completion(model=_MODEL, messages=_turns(("user", "x"))) == "TURN"
     (home / ".env").write_text("HMV_PERSIST=0\n", encoding="utf-8")
     monkeypatch.setattr(module, "_conversation_id", lambda: "session-1")
     assert client._create_chat_completion(model=_MODEL, messages=_turns(("user", "x"))) == "TURN"
-    assert len(calls) == 4 and _FakeSession.opened == 0
+    assert len(calls) == 3 and _FakeSession.opened == 0
+
+
+def test_persist_auxiliary_call_borrows_a_session_and_never_touches_conversations(
+    persist: Any, monkeypatch: Any
+) -> None:
+    module, client, pools, home = persist
+    monkeypatch.setattr(module, "_in_auxiliary_call", lambda: True)
+    monkeypatch.setattr(module, "_conversation_id", lambda: "")  # titles/summaries may have none
+    messages = _turns(("system", "Title it"), ("user", "hi"))
+    reply = client._create_chat_completion(model=_MODEL, messages=messages)
+    assert reply.choices[0].message.content == "reply 1"
+    assert pools[0].stats()["conversations"] == 0 and _FakeSession.opened == 1
+    log = [json.loads(line) for line in (home / "logs" / "hmv-persist.log").read_text().splitlines()]
+    assert log[-1]["event"] == "aux_completion" and log[-1]["mode"] == "cold"
+    assert "Title it" not in json.dumps(log)
+
+
+def test_persist_usage_is_read_from_the_live_pool(persist: Any, monkeypatch: Any) -> None:
+    module, client, pools, home = persist
+    account = {"plan": {"title": "Pro"}, "budget": {"usagePercentage": 42.0, "paygEnabled": False}}
+    monkeypatch.setattr(module, "_PERSIST_GENERATION", 7)
+    pool = SimpleNamespace(closed=False, account_snapshot=lambda max_age: ({"id": "u"}, account))
+    monkeypatch.setitem(module._PERSIST_REGISTRY.pools, str(home), (7, pool))
+    assert module._persist_account_snapshot() == ({"id": "u"}, account)
+    monkeypatch.setitem(module._PERSIST_REGISTRY.pools, str(home), (6, pool))  # older version's pool
+    assert module._persist_account_snapshot() is None
+
+
+def test_child_env_carries_the_private_bytecode_cache(plugin: Any, monkeypatch: Any, tmp_path: Any) -> None:
+    module, _, _ = plugin
+    monkeypatch.setenv("HMV_PYCACHE_DIR", str(tmp_path / "pyc"))
+    env = module._allowed_child_env({"PATH": "/usr/bin"}, vibe_home=tmp_path / "vibe")
+    assert env["PYTHONPYCACHEPREFIX"] == str(tmp_path / "pyc")
 
 
 def test_persist_close_interrupts_a_prompt_in_flight(persist: Any) -> None:

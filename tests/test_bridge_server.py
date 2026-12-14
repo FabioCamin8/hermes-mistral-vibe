@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import threading
 from pathlib import Path
 from types import ModuleType
 
@@ -457,13 +458,13 @@ def test_make_hermes_backend_wraps_lazy_imports_and_parses_json_strings(bridge, 
         monkeypatch.setitem(sys.modules, name, mod)
 
     backend = bridge.make_hermes_backend(task_id="task-1")
-    assert calls[0][0] == "load_store"
 
     assert backend.memory({"target": "user", "operations": [{"action": "add", "content": "x"}]}) == {
         "success": True,
         "done": True,
         "target": "user",
     }
+    assert calls[0][0] == "load_store"  # the memory call waited for the background load
     _, mem_kwargs = calls[1]
     assert mem_kwargs["store"] is loaded_store
     assert mem_kwargs["action"] == "" and mem_kwargs["target"] == "user"
@@ -563,3 +564,35 @@ def test_claimed_with_id_never_name_matched_to_different_id(bridge) -> None:
     assert result["matched"] == []
     assert len(result["claimed_not_executed"]) == 1
     assert len(result["executed_not_claimed"]) == 1
+
+
+def test_make_hermes_backend_loads_the_memory_store_in_the_background(bridge, monkeypatch) -> None:
+    release = threading.Event()
+    store = object()
+    seen: list[object] = []
+    tools_pkg = ModuleType("tools")
+    tools_pkg.__path__ = []
+    mem_mod = ModuleType("tools.memory_tool")
+    mem_mod.load_on_disk_store = lambda: release.wait(5) and store
+    mem_mod.memory_tool = lambda **kw: seen.append(kw["store"]) or json.dumps({"success": True})
+    todo_mod = ModuleType("tools.todo_tool")
+    todo_mod.TodoStore = object
+    todo_mod.todo_tool = lambda **kw: json.dumps({"todos": [], "revision": 0})
+    skills_mod = ModuleType("tools.skills_tool")
+    skills_mod.skill_view = skills_mod.skills_list = lambda *a, **k: json.dumps({"success": True})
+    for name, mod in {"tools": tools_pkg, "tools.memory_tool": mem_mod,
+                      "tools.todo_tool": todo_mod, "tools.skills_tool": skills_mod}.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    backend = bridge.make_hermes_backend()  # returns while the store is still loading
+    assert backend.todo_list({})["revision"] == 0  # other tools do not wait for it
+    threading.Timer(0.1, release.set).start()
+    assert backend.memory({"target": "memory", "operations": []}) == {"success": True}
+    assert seen == [store]
+
+    def broken():
+        raise OSError("disk")
+
+    mem_mod.load_on_disk_store = broken
+    with pytest.raises(OSError):
+        bridge.make_hermes_backend().memory({"target": "memory"})

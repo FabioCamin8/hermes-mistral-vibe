@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from vibe_core.runtime import kill_group, scrub_env, spawn
+from vibe_core.runtime import bytecode_cache_dir, kill_group, scrub_env, spawn
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -250,3 +250,28 @@ def test_spawn_resolves_bare_name_against_child_cwd_for_relative_path(tmp_path):
     proc = spawn(["hmv-test-exe"], env={"PATH": "bin"}, cwd=str(tmp_path))
     proc.wait(timeout=10)
     assert marker.read_text(encoding="utf-8") == "ran"
+
+
+def test_bytecode_cache_dir_is_private_and_overridable(tmp_path):
+    default = bytecode_cache_dir({"HOME": str(tmp_path)})
+    assert default == str(tmp_path / ".cache" / "hermes-mistral-vibe" / "pycache")
+    assert os.stat(default).st_mode & 0o077 == 0
+    assert bytecode_cache_dir({"XDG_CACHE_HOME": str(tmp_path / "xdg")}) == str(
+        tmp_path / "xdg" / "hermes-mistral-vibe" / "pycache"
+    )
+    custom = tmp_path / "pyc"
+    assert bytecode_cache_dir({"HMV_PYCACHE_DIR": str(custom), "HOME": "/nonexistent"}) == str(custom)
+    custom.chmod(0o777)  # writable by others: their bytecode would run as us
+    assert bytecode_cache_dir({"HMV_PYCACHE_DIR": str(custom)}) is None
+    assert bytecode_cache_dir({}) is None
+    env = scrub_env({}, vibe_home=None, extra={"PYTHONPYCACHEPREFIX": default})
+    assert env["PYTHONPYCACHEPREFIX"] == default
+
+
+def test_transport_passes_the_bytecode_cache_to_vibe_acp(tmp_path, monkeypatch):
+    monkeypatch.delitem(sys.modules, "vibe_core.client", raising=False)  # other tests stub it
+    from vibe_core.client import AcpTransport
+
+    monkeypatch.setenv("HMV_PYCACHE_DIR", str(tmp_path / "cache"))
+    transport = AcpTransport(["vibe-acp"], vibe_home=tmp_path / "vibe", cwd=tmp_path)
+    assert transport.client.env["PYTHONPYCACHEPREFIX"] == str(tmp_path / "cache")

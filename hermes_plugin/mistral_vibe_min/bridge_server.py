@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -464,6 +465,35 @@ def _parse_hermes_result(raw: Any, tool: str) -> dict[str, Any]:
     raise RuntimeError(f"Hermes {tool} returned unsupported result type: {type(raw).__name__}")
 
 
+class _Deferred:
+    """A value loaded on a background thread; ``get`` waits for it (and re-raises its error).
+
+    Hermes' on-disk memory store takes ~3 s to load (it resolves host features through the
+    provider registry), and Vibe starts this server on the first bridge call of every session:
+    loading it in the background lets ``initialize``/``tools/list`` and the other tools answer
+    at once, and a memory call waits only for what is left of the load."""
+
+    def __init__(self, load: Any) -> None:
+        self._done = threading.Event()
+        self._value: Any = None
+        self._error: BaseException | None = None
+        threading.Thread(target=self._run, args=(load,), name="hmv-bridge-load", daemon=True).start()
+
+    def _run(self, load: Any) -> None:
+        try:
+            self._value = load()
+        except BaseException as exc:  # surfaced to the memory call that needs it
+            self._error = exc
+        finally:
+            self._done.set()
+
+    def get(self) -> Any:
+        self._done.wait()
+        if self._error is not None:
+            raise self._error
+        return self._value
+
+
 class _HermesBackend:
     """Wraps Hermes' real tool functions. Stores are injected at construction:
     in a live Hermes process pass the agent's own ``_memory_store``/``_todo_store``
@@ -478,10 +508,11 @@ class _HermesBackend:
         self._task_id = task_id
 
     def memory(self, args: dict[str, Any]) -> dict[str, Any]:
+        store = self._memory_store
         raw = self._fns["memory_tool"](
             action=args.get("action", ""),
             target=args.get("target"),
-            store=self._memory_store,
+            store=store.get() if isinstance(store, _Deferred) else store,
             **{k: args.get(k) for k in ("content", "old_text", "new_text", "operations")},
         )
         return _parse_hermes_result(raw, "memory")
@@ -515,8 +546,9 @@ def make_hermes_backend(
     """Build a backend over Hermes' real tool functions, imported lazily.
 
     Raises RuntimeError (never a silent fallback) if the Hermes modules cannot be
-    imported. ``hermes_root`` (the hermes-agent checkout) is prepended to sys.path
-    when given. Run this with the Hermes interpreter/venv: memory_tool imports
+    imported. The on-disk memory store loads in the background (see ``_Deferred``).
+    ``hermes_root`` (the hermes-agent checkout) is prepended to sys.path when given.
+    Run this with the Hermes interpreter/venv: memory_tool imports
     Hermes observability/config modules, and ``HERMES_HOME`` must point at the
     target profile (Hermes resolves its home from the environment per call).
 
@@ -549,7 +581,7 @@ def make_hermes_backend(
             "sys.path (PYTHONPATH or hermes_root=...), with HERMES_HOME set to the target profile."
         ) from exc
     if memory_store is None:
-        memory_store = load_on_disk_store()
+        memory_store = _Deferred(load_on_disk_store)
     if todo_store is None:
         todo_store = TodoStore()
     return _HermesBackend(

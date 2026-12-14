@@ -43,6 +43,8 @@ With persistent sessions (`HMV_PERSIST=1`) the account is read when the
 session opens and the decision is re-checked before every prompt; a cached
 decision is never older than five minutes (a background pass refreshes idle
 sessions every four). A refusal closes the session before anything is sent.
+`/usage` then shows the account as read by a warm session, at most five
+minutes old.
 
 ## Honest identity, no spoofing
 
@@ -81,11 +83,15 @@ process group, so teardown only ever kills our own child.
 - **Long-lived processes (persistent sessions).** With `HMV_PERSIST=1` each
   open conversation keeps a signed-in `vibe-acp` process (about 250 MB) for
   up to `HMV_PERSIST_IDLE_S` (default 600 s) of inactivity, plus one
-  pre-warmed spare; `HMV_PERSIST_MAX_SESSIONS` (default 2) caps them. A hard
+  pre-warmed spare; `HMV_PERSIST_MAX_SESSIONS` (default 3) caps them. A hard
   kill of the Hermes process (SIGKILL) can leave them running until their
   stdin closes. Vibe 3.2.3 harness tools that cannot be disabled
   (`run_typescript`, `search_tool_functions`) stay visible to the model;
   calls they make are still subject to the strict `pre_tool` hook.
+- **Bytecode cache.** `vibe-acp` gets `PYTHONPYCACHEPREFIX` pointing at a
+  cache owned by the Hermes user (mode 0700); the plugin skips it when the
+  directory is not owned by that user or is group/world-writable, since
+  anyone who can write there could plant code Vibe would run.
 - **Credential shape is unproven.** For api-key sign-ins the stored value is
   the wire bearer; whether it is accepted off-harness is an open question for
   Mistral. File permissions and host hygiene are the controls you have today.

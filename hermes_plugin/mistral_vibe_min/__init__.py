@@ -136,7 +136,7 @@ _FINGERPRINT_RE = re.compile(r"[0-9a-f]{16}")
 # can still fail open on cold/slow hosts, while setup/discover are unbounded.
 _PROBE_TIMEOUT_S = 30.0
 # Honest probe identity; mirror of vibe_core.CLIENT_INFO.
-_PROBE_CLIENT_INFO = {"name": "hermes-mistral-vibe", "version": "0.3.0"}
+_PROBE_CLIENT_INFO = {"name": "hermes-mistral-vibe", "version": "0.4.0"}
 
 
 def _hermes_home() -> Path:
@@ -366,7 +366,18 @@ def _allowed_child_env(base: Mapping[str, str], vibe_home: Path | None = None) -
     # so two profiles on one machine cannot share credentials via the keyring.
     env["VIBE_TOKEN_STORE"] = "file"
     env["VIBE_ENABLE_TELEMETRY"] = "false"
+    pycache = _bytecode_cache_dir()
+    if pycache is not None:
+        env["PYTHONPYCACHEPREFIX"] = pycache
     return env
+
+
+def _bytecode_cache_dir() -> str | None:
+    """vibe_core.runtime.bytecode_cache_dir (saves ~5 s per vibe-acp start); None without vibe_core."""
+    try:
+        return _vibe_core_module("runtime").bytecode_cache_dir()
+    except Exception:
+        return None
 
 
 def _check_agent_version(result: Any) -> None:
@@ -718,9 +729,10 @@ def _parse_reset_at(value: Any) -> datetime | None:
 # (vibe_core.session_pool), keyed by Hermes' HERMES_SESSION_ID. The first
 # completion of a conversation sends Hermes' full rendered prompt; later ones
 # send only what Hermes appended since (user message, tool results). Anything
-# else -- edited/compressed history, a changed toolset, a dead process, an
-# auxiliary call -- gets a fresh session with the full prompt, or the per-turn
-# path. A pre-warmed spare makes a new conversation's first turn warm too.
+# else -- edited/compressed history, a changed toolset, a dead process -- gets a
+# fresh session with the full prompt. Auxiliary calls (titles, summaries) borrow
+# the warm spare for one fresh session. A pre-warmed spare makes a new
+# conversation's first turn warm too; a full pool falls back to the per-turn path.
 
 _PERSIST_GENERATION = time.time_ns()  # newer plugin versions win the shared pool registry
 _PERSIST_REGISTRY = sys.modules.setdefault("_hmv_persistent_pools", type(sys)("_hmv_persistent_pools"))
@@ -740,7 +752,7 @@ def _persist_settings() -> dict[str, Any] | None:
         except ValueError:
             return default
 
-    return {"max_sessions": int(number("HMV_PERSIST_MAX_SESSIONS", 2, 1)),
+    return {"max_sessions": int(number("HMV_PERSIST_MAX_SESSIONS", 3, 1)),
             "idle_s": number("HMV_PERSIST_IDLE_S", 600, 30)}
 
 
@@ -778,6 +790,23 @@ def _persist_pool(settings: dict[str, Any]) -> Any:
         _PERSIST_REGISTRY.pools[key] = (_PERSIST_GENERATION, pool)
     pool.start()
     return pool
+
+
+_USAGE_MAX_AGE_S = 300.0  # same bound as the turn gate's cache (GateConfig.cache_ttl_s)
+
+
+def _persist_account_snapshot() -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Identity + account from this profile's live pool (never starts one), or None."""
+    if _persist_settings() is None:
+        return None
+    with _PERSIST_REGISTRY.lock:
+        current = _PERSIST_REGISTRY.pools.get(str(_hermes_home()))
+    if current is None or current[0] != _PERSIST_GENERATION or current[1].closed:
+        return None
+    try:
+        return current[1].account_snapshot(_USAGE_MAX_AGE_S)
+    except Exception:
+        return None
 
 
 def _persist_shutdown_owned() -> None:
@@ -931,16 +960,21 @@ def _persist_prewarm_at_load() -> None:
         _persist_log(event="prewarm_skipped", error=type(exc).__name__)
         return
 
-    def work() -> None:
+    def probe() -> None:
         tools = _probe_bridge(entry)
         if isinstance(tools, str) or not set(_BRIDGE_TOOLS) <= set(tools):
             detail = tools if isinstance(tools, str) else "missing tools"
             _persist_log(home, event="bridge_probe_failed", detail=detail)
         else:
             _persist_log(home, event="bridge_probe_ok", tools=len(tools))
-        pool.prewarm(spec)
 
-    threading.Thread(target=work, name="hmv-persist-prewarm", daemon=True).start()
+    # The spare build starts now (its own thread), so a turn arriving right after a load or a
+    # restart waits for it instead of starting a second process; the bridge check runs alongside.
+    try:
+        pool.prewarm(spec)
+    except Exception as exc:
+        _persist_log(home, event="prewarm_skipped", error=type(exc).__name__)
+    threading.Thread(target=probe, name="hmv-persist-bridge-probe", daemon=True).start()
 
 
 _BRIDGE_TOOLS = ("memory", "todo_list", "skill_view", "skills_list")
@@ -986,10 +1020,11 @@ class VibeACPClient(ACPClient):
         """One completion on the conversation's persistent session; None = use the per-turn path."""
         model = str(model or "").strip()
         settings = _persist_settings()
-        if settings is None or not model or model == self.placeholder_model or _in_auxiliary_call():
+        if settings is None or not model or model == self.placeholder_model:
             return None
+        auxiliary = _in_auxiliary_call()
         conversation_id = _conversation_id()
-        if not conversation_id:
+        if not auxiliary and not conversation_id:
             return None
         pool = _persist_pool(settings)
         if pool is None:
@@ -998,8 +1033,12 @@ class VibeACPClient(ACPClient):
         spec = _session_spec(model)
         messages = [m for m in (messages or []) if isinstance(m, dict)]
         try:
-            with pool.conversation(f"{model}|{conversation_id}") as conv:
-                reply = self._persistent_turn(pool, conv, spec, model, messages, tools, tool_choice, timeout)
+            if auxiliary:
+                reply = self._auxiliary_turn(pool, spec, model, messages, tools, tool_choice, timeout)
+            else:
+                with pool.conversation(f"{model}|{conversation_id}") as conv:
+                    reply = self._persistent_turn(pool, conv, spec, model, messages, tools, tool_choice,
+                                                  timeout)
         except pool_mod.PoolFull:
             _persist_log(event="pool_full")
             return None
@@ -1054,6 +1093,33 @@ class VibeACPClient(ACPClient):
                      prompt_chars=len(text), setup_s=round(ready - began, 2),
                      prompt_s=round(reply.prompt_s, 2),
                      ttft_s=None if reply.ttft_s is None else round(reply.ttft_s, 2),
+                     tokens={k: v for k, v in reply.usage.items() if isinstance(v, (int, float))},
+                     **pool.stats())
+        return reply
+
+    def _auxiliary_turn(self, pool: Any, spec: Any, model: str, messages: list[dict[str, Any]],
+                        tools: Any, tool_choice: Any, timeout: Any) -> Any:
+        """A one-shot call (title, summary...): a fresh session on the warm spare, never a conversation's."""
+        began = time.monotonic()
+        text = _acp._format_messages_as_prompt(messages, model=model, tools=tools, tool_choice=tool_choice)
+        try:
+            with pool.borrow(spec) as (session, mode):
+                ready = time.monotonic()
+                self._persist_inflight = session
+                try:
+                    with session.lock:
+                        reply = session.prompt(text, timeout=_acp._effective_timeout(timeout))
+                finally:
+                    self._persist_inflight = None
+        except BaseException as exc:
+            _persist_log(event="aux_failed", error=type(exc).__name__,
+                         reason=getattr(exc, "gate_reason", None) or getattr(exc, "category", None))
+            raise
+        self.last_gate_allow = reply.gate.allow
+        self.last_gate_reason = reply.gate.reason
+        self.last_gate_payg_state = reply.gate.payg_state
+        _persist_log(event="aux_completion", mode=mode, n_msgs=len(messages), prompt_chars=len(text),
+                     setup_s=round(ready - began, 2), prompt_s=round(reply.prompt_s, 2),
                      tokens={k: v for k, v in reply.usage.items() if isinstance(v, (int, float))},
                      **pool.stats())
         return reply
@@ -1406,15 +1472,21 @@ class VibeProviderProfile(ProviderProfile):
 
         plan_title: str | None = None
         try:
-            command = _resolved_vibe_acp_command(self)
-            if command is None:
-                raise RuntimeError("vibe-acp not found")
-            with tempfile.TemporaryDirectory(prefix="hmv-vibe-usage-") as cwd:
-                # Identity is read in THIS probe session and compared with the
-                # stored binding before any quota is attributed (G2).
-                probe = _probe_session(
-                    command, _allowed_child_env(os.environ), cwd, include_identity=True
-                )
+            # A live persistent session's gate read (at most _USAGE_MAX_AGE_S old) answers well
+            # inside Hermes' 10 s hook deadline; a cold probe (~8-13 s) may not.
+            pooled = _persist_account_snapshot()
+            if pooled is not None:
+                probe: Any = {"identity": pooled[0], "account": pooled[1]}
+            else:
+                command = _resolved_vibe_acp_command(self)
+                if command is None:
+                    raise RuntimeError("vibe-acp not found")
+                with tempfile.TemporaryDirectory(prefix="hmv-vibe-usage-") as cwd:
+                    # Identity is read in THIS probe session and compared with the
+                    # stored binding before any quota is attributed (G2).
+                    probe = _probe_session(
+                        command, _allowed_child_env(os.environ), cwd, include_identity=True
+                    )
             current_fp = _compute_fingerprint(probe.get("identity") if isinstance(probe, dict) else None)
             if stored_fp is not None and current_fp != stored_fp:
                 identity_fp = current_fp
