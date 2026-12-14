@@ -1438,11 +1438,33 @@ class VibeProviderProfile(ProviderProfile):
         }
 
     def get_model_context_length(self, model: str) -> int | None:
-        """The window Vibe itself reports for *model* (seen by a live session), else Hermes' lookup."""
+        """The window Vibe itself reports for *model*, else Hermes' lookup.
+
+        Hermes asks before the first session of a fresh process is open, so the last window
+        seen is kept in <profile>/cache/hmv-context-windows.json (model -> int, nothing else)."""
+        model = str(model)
         try:
-            return _vibe_core_module("session_pool").context_window(str(model))
+            live = _vibe_core_module("session_pool").context_window(model)
         except Exception:
-            return None
+            live = None
+        path = _hermes_home() / "cache" / "hmv-context-windows.json"
+        try:
+            known = json.loads(path.read_text(encoding="utf-8"))
+            known = known if isinstance(known, dict) else {}
+        except (OSError, ValueError):
+            known = {}
+        if live is None:
+            saved = known.get(model)
+            return saved if isinstance(saved, int) and not isinstance(saved, bool) and saved > 0 else None
+        if known.get(model) != live:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps({**known, model: live}, sort_keys=True), encoding="utf-8")
+                tmp.replace(path)
+            except OSError:
+                pass
+        return live
 
     def discover_models(self) -> list[dict[str, str]] | None:
         """Catalogue from a throwaway `session/new`; None falls back to fallback_models."""

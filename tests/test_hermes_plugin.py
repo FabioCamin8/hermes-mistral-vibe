@@ -1150,6 +1150,8 @@ def test_profile_context_length_comes_from_the_window_vibe_reported(persist: Any
     try:
         assert profile.get_model_context_length("deepseek-x") == 400000
         assert profile.get_model_context_length("never-seen") is None  # Hermes' own lookup applies
+        pool_mod._CONTEXT_WINDOWS.clear()  # a restarted process: no session open yet
+        assert profile.get_model_context_length("deepseek-x") == 400000
     finally:
         pool_mod._CONTEXT_WINDOWS.clear()
         pool_mod._CONTEXT_WINDOWS.update(old)
