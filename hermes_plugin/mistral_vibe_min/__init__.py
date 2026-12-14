@@ -1074,17 +1074,17 @@ class VibeACPClient(ACPClient):
                     messages, model=model, tools=tools, tool_choice=tool_choice)
             session = conv.session
             ready = time.monotonic()
-            self._persist_inflight = session
-            try:
-                with session.lock:
-                    reply = session.prompt(text, timeout=_acp._effective_timeout(timeout))
-            finally:
-                self._persist_inflight = None
+            reply = self._prompt_cancellable(session, text, timeout)
         except BaseException as exc:
             pool.discard(conv)  # never reuse a session whose open or turn failed
             _persist_log(event="completion_failed", error=type(exc).__name__,
                          reason=getattr(exc, "gate_reason", None) or getattr(exc, "category", None))
             raise
+        if reply.stop_reason == "cancelled":
+            # Vibe holds a half turn Hermes will not replay: the next turn opens a fresh session.
+            state.clear()
+            _persist_log(event="cancelled", mode=mode, prompt_s=round(reply.prompt_s, 2))
+            return reply
         state.update(spec=spec, tools=tools_digest, digests=digests)
         self.last_gate_allow = reply.gate.allow
         self.last_gate_reason = reply.gate.reason
@@ -1105,12 +1105,7 @@ class VibeACPClient(ACPClient):
         try:
             with pool.borrow(spec) as (session, mode):
                 ready = time.monotonic()
-                self._persist_inflight = session
-                try:
-                    with session.lock:
-                        reply = session.prompt(text, timeout=_acp._effective_timeout(timeout))
-                finally:
-                    self._persist_inflight = None
+                reply = self._prompt_cancellable(session, text, timeout)
         except BaseException as exc:
             _persist_log(event="aux_failed", error=type(exc).__name__,
                          reason=getattr(exc, "gate_reason", None) or getattr(exc, "category", None))
@@ -1123,6 +1118,33 @@ class VibeACPClient(ACPClient):
                      tokens={k: v for k, v in reply.usage.items() if isinstance(v, (int, float))},
                      **pool.stats())
         return reply
+
+    def _prompt_cancellable(self, session: Any, text: str, timeout: Any) -> Any:
+        self._persist_inflight = session
+        try:
+            with session.lock:
+                if self._cancel_event().is_set():
+                    raise InterruptedError("cancelled before the prompt was sent")
+                return session.prompt(text, timeout=_acp._effective_timeout(timeout))
+        finally:
+            self._persist_inflight = None
+
+    def _cancel_event(self) -> threading.Event:
+        event = self.__dict__.get("_cancelled")
+        if event is None:
+            event = self.__dict__.setdefault("_cancelled", threading.Event())
+        return event
+
+    def cancel(self) -> None:
+        """Hermes' interrupt hook (called from another thread): ACP ``session/cancel``.
+
+        The prompt then ends with stopReason ``cancelled`` and the process stays in the
+        pool. shortcut: a cancel landing between the pre-prompt check and the prompt write
+        is ignored by Vibe and that turn runs to the end; close() still bounds it."""
+        self._cancel_event().set()
+        session = getattr(self, "_persist_inflight", None)
+        if session is not None:  # no log here: this thread may not carry the profile's context
+            session.cancel()
 
     def close(self) -> None:
         # Hermes closes the client to interrupt a turn: stop a persistent prompt in flight

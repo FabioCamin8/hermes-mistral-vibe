@@ -219,6 +219,18 @@ def run(entries: list[dict[str, Any]]) -> None:
                 if isinstance(extra_request, dict) and extra_request.get("id") == wanted_id:
                     _log_response(extra_request)
                     break
+        if entry.get("until_cancel"):
+            # A long turn: answer only once the client sends the session/cancel notification.
+            for extra in lines:
+                try:
+                    extra_request = json.loads(extra)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(extra_request, dict) and extra_request.get("method") == "session/cancel":
+                    if log_path:
+                        with open(log_path, "a", encoding="utf-8") as log:
+                            log.write("session/cancel\n")
+                    break
         if "error" in entry:
             _write(_response(request_id, error=entry["error"]))
         else:

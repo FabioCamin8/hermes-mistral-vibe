@@ -70,6 +70,8 @@ class AcpClient:
         self._stderr_lock = threading.Lock()
         self._next_id = 0
         self._closed = False
+        # cancel() writes from another thread while request() owns the reader loop.
+        self._write_lock = threading.Lock()
 
     def start(self) -> dict[str, Any]:
         """Spawn ACP and perform the non-billable initialize handshake."""
@@ -110,6 +112,25 @@ class AcpClient:
             # Fixed text: never echo the child's (arbitrary) version string.
             raise AcpError(None, f"unsupported ACP agent version; supported: {supported}")
 
+    def _write(self, proc: subprocess.Popen[str], message: dict[str, Any]) -> None:
+        if proc.stdin is None:
+            raise AcpError(None, "ACP stdin closed")
+        try:
+            with self._write_lock:
+                proc.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
+                proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            raise AcpError(None, "ACP stdin closed") from exc
+
+    def notify(self, method: str, params: dict[str, Any]) -> None:
+        """Send a JSON-RPC notification (no id, no reply). Safe from another thread."""
+        if method in BILLABLE_METHODS:
+            raise PermissionError("billable")
+        proc = self.proc
+        if proc is None or self._closed:
+            raise RuntimeError("ACP client is not running")
+        self._write(proc, {"jsonrpc": "2.0", "method": method, "params": params})
+
     def request(self, method: str, params: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
         """Send one request and return its object result."""
         if method in BILLABLE_METHODS and not self.allow_prompt:
@@ -121,11 +142,7 @@ class AcpClient:
         self._next_id += 1
         request_id = self._next_id
         payload = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
-        try:
-            proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
-            proc.stdin.flush()
-        except (BrokenPipeError, OSError) as exc:
-            raise AcpError(None, "ACP stdin closed") from exc
+        self._write(proc, payload)
 
         deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         while True:
@@ -291,11 +308,7 @@ class AcpClient:
                 "id": message["id"],
                 "error": {"code": -32601, "message": "Method not found"},
             }
-        try:
-            self.proc.stdin.write(json.dumps(response, separators=(",", ":")) + "\n")
-            self.proc.stdin.flush()
-        except (BrokenPipeError, OSError) as exc:
-            raise AcpError(None, "ACP stdin closed") from exc
+        self._write(self.proc, response)
 
     def _capability_enabled(self, capability: str, feature: str | None = None) -> bool:
         capabilities = self.client_capabilities or {}

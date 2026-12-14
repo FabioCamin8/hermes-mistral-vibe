@@ -484,6 +484,10 @@ class AcpTransport:
         self._raise_if_dead()
         return self._client.close_session(session_id)
 
+    def cancel(self, session_id: str) -> None:
+        """ACP ``session/cancel`` (a notification): the running prompt ends with stopReason cancelled."""
+        self._client.notify("session/cancel", {"sessionId": session_id})
+
     session_close = close_session
 
     def close(self) -> None:

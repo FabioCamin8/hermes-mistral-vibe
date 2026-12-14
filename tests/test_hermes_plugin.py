@@ -938,6 +938,8 @@ class _FakeSession:
         self.prompts: list[str] = []
         self.closed = False
         self.fail = False
+        self.block: threading.Event | None = None
+        self.cancels = 0
         self.opened_at = time.monotonic()
         self.gate_age = 0.0
 
@@ -950,9 +952,20 @@ class _FakeSession:
             self.closed = True
             raise RuntimeError("transport failure (crash)")
         self.prompts.append(text)
+        stop = "end_turn"
+        if self.block is not None:  # a long turn: ends when cancel() arrives
+            self.block.wait(5)
+            stop = "cancelled" if self.cancels else "end_turn"
         gate = SimpleNamespace(allow=True, reason="ok", payg_state="unverified")
         return SimpleNamespace(text=f"reply {len(self.prompts)}", gate=gate, prompt_s=0.1, ttft_s=0.05,
-                               usage={"inputTokens": 100, "outputTokens": 3, "cachedReadTokens": 90})
+                               usage={"inputTokens": 100, "outputTokens": 3, "cachedReadTokens": 90},
+                               stop_reason=stop)
+
+    def cancel(self) -> bool:
+        self.cancels += 1
+        if self.block is not None:
+            self.block.set()
+        return True
 
     def renew(self) -> None:
         self.prompts = []
@@ -1049,6 +1062,42 @@ def test_persist_failed_turn_discards_the_session(persist: Any) -> None:
     # Hermes' retry: a fresh session with the full prompt
     client._create_chat_completion(model=_MODEL, messages=history)
     assert _session_of(pools).prompts == ["FULL:hi|reply 1|again"]
+
+
+def test_persist_cancel_stops_the_running_prompt_and_keeps_the_process(persist: Any) -> None:
+    module, client, pools, home = persist
+    history = _turns(("user", "hi"))
+    client._create_chat_completion(model=_MODEL, messages=history)
+    session = _session_of(pools)
+    session.block = threading.Event()
+    history += _turns(("assistant", "reply 1"), ("user", "long one"))
+    worker = threading.Thread(target=client._create_chat_completion,
+                              kwargs={"model": _MODEL, "messages": history})
+    worker.start()
+    deadline = time.monotonic() + 5
+    while client.__dict__.get("_persist_inflight") is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    client.cancel()
+    worker.join(5)
+    assert not worker.is_alive() and session.cancels == 1 and not session.closed
+    client.close()  # the owner's cleanup after the cancel must not kill the pooled process
+    assert not session.closed
+    log = [json.loads(line) for line in (home / "logs" / "hmv-persist.log").read_text().splitlines()]
+    assert log[-1]["event"] == "cancelled"
+    # Vibe holds a half turn: the next turn reopens with the full prompt
+    client._cancel_event().clear()  # stands in for the new client Hermes makes after an interrupt
+    history += _turns(("user", "after"))
+    client._create_chat_completion(model=_MODEL, messages=history)
+    assert _session_of(pools) is not session and _session_of(pools).prompts == [
+        "FULL:hi|reply 1|long one|after"]
+
+
+def test_persist_cancel_before_the_prompt_sends_nothing(persist: Any) -> None:
+    module, client, pools, _ = persist
+    client.cancel()
+    with pytest.raises(InterruptedError):
+        client._create_chat_completion(model=_MODEL, messages=_turns(("user", "hi")))
+    assert _FakeSession.opened == 1 and _session_of(pools) is None
 
 
 def test_persist_off_or_no_session_id_use_per_turn_path(persist: Any, monkeypatch: Any) -> None:

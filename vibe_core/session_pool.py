@@ -337,6 +337,20 @@ class PersistentSession:
         stop = result.get("stopReason") if isinstance(result.get("stopReason"), str) else None
         return SessionReply(reply_text, usage, tool_calls, stop, ended - began, ttft, decision)
 
+    def cancel(self) -> bool:
+        """Ask Vibe to stop the running prompt. Called WITHOUT ``lock`` (from another thread).
+
+        Returns False if there was nothing to send to. The prompt call then returns with
+        stopReason ``cancelled``; the caller decides what to keep."""
+        session_id = self.session_id
+        if session_id is None or not self.alive:
+            return False
+        try:
+            self.transport.cancel(session_id)
+        except (AcpError, OSError, RuntimeError):
+            return False
+        return True
+
     def close(self) -> None:
         if self.closed:
             return

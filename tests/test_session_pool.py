@@ -350,3 +350,31 @@ def test_context_window_is_taken_from_vibe_usage_updates():
     sp._note_context_window("model-x", [update(used=0, size=400000)])
     assert sp.context_window("model-x") == 400000
     sp._CONTEXT_WINDOWS.pop("model-x", None)
+
+
+def test_cancel_ends_the_running_prompt_and_the_session_stays_usable(make_spec, tmp_path):
+    long_turn = {
+        "kind": "respond",
+        "method": "session/prompt",
+        "times": 1,
+        "notify": [_chunk("partial")],
+        "until_cancel": True,
+        "result": {"stopReason": "cancelled"},
+    }
+    entries = _entries()
+    session = PersistentSession(make_spec(entries[:-1] + [long_turn, entries[-1]]))
+    try:
+        assert session.cancel() is True  # nothing running: Vibe ignores it, nothing breaks
+        replies = []
+        worker = threading.Thread(target=lambda: replies.append(session.prompt("User:\nlong")))
+        with session.lock:
+            worker.start()
+            assert _wait(lambda: "session/prompt" in _methods(tmp_path), 10)
+            assert session.cancel() is True
+            worker.join(10)
+            assert replies and replies[0].stop_reason == "cancelled" and replies[0].text == "partial"
+            assert session.alive and session.prompt("User:\nnext").text == "OK"
+    finally:
+        session.close()
+    assert session.cancel() is False
+    assert "session/cancel" in _methods(tmp_path)
