@@ -30,7 +30,15 @@ allowance.
 **Status:** preview. Turns run through the plugin's own ACP client
 (`vibe_core`), which `scripts/install-plugin.sh` vendors into the plugin
 directory, so nothing has to be installed into the interpreter Hermes runs on.
-Without it the provider falls back to Hermes' ACP session path (no bridge).
+The client uses Hermes' published plugin API (`providers`, `hermes_cli.config`,
+`gateway.session_context.get_session_env`) and `agent.acp_openai_bridge`, the
+helper module Hermes' own ACP clients share (it declares `__all__` but is not
+yet listed in Hermes 1.0.3's `plugin_api.json`, so `hermes plugins validate`
+warns about it). One read is private: whether a call is an auxiliary one
+(titles, summaries); without it those calls use a one-shot session. The tool
+bridge subprocess imports Hermes' own `memory`, `todo` and `skills` tools.
+With persistent sessions off, every turn opens one session (account gate,
+explicit model, tool bridge) and closes it after the reply.
 
 ## Requirements
 

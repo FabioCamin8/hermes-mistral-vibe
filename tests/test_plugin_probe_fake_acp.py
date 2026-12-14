@@ -35,14 +35,13 @@ _MISSING = object()
 def plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     """Adapted stub-Hermes fixture from test_hermes_plugin.py.
 
-    Only the plugin import surface is stubbed; `_assert_supported_agent_version`
-    is stubbed exactly as there (it guards `spawn`, not the probe path).
-    `_run_probe`/`_probe_*` and the profile surfaces stay real.
+    Only the plugin import surface is stubbed; `_run_probe`/`_probe_*` and the
+    profile surfaces stay real.
     """
     monkeypatch.setenv("HMV_VIBE_HOME", str(tmp_path / "vibe-home"))
     names = (
         "agent",
-        "agent.acp_client",
+        "agent.acp_openai_bridge",
         "agent.account_usage",
         "providers",
         "providers.base",
@@ -53,23 +52,11 @@ def plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
 
     agent = ModuleType("agent")
     agent.__path__ = []
-    acp = ModuleType("agent.acp_client")
-    acp.ACPClient = object  # replaced below with a real stub class
-    acp._acp_supported = lambda _command, _args: True  # noqa: E731
-    acp._build_subprocess_env = lambda: dict(os.environ)  # noqa: E731
-
-    class ACPClient:
-        placeholder_model = "acp"
-        label = "ACP"
-        unsupported_transport_hint = "unsupported"
-
-        def __init__(self, **_kwargs: Any) -> None:
-            self._acp_command = "vibe-acp"
-            self._acp_args: list[str] = []
-            self._acp_cwd = "/tmp"
-
-    acp.ACPClient = ACPClient  # type: ignore[attr-defined]
-    agent.acp_client = acp
+    bridge = ModuleType("agent.acp_openai_bridge")
+    bridge.completion_to_stream_chunks = lambda completion: [completion]  # type: ignore[attr-defined]
+    bridge.extract_tool_calls_from_text = lambda text: ([], text)  # type: ignore[attr-defined]
+    bridge.render_tool_bridge_sections = lambda tools, tool_choice: []  # type: ignore[attr-defined]
+    agent.acp_openai_bridge = bridge  # type: ignore[attr-defined]
 
     @dataclasses.dataclass(frozen=True)
     class _AccountUsageWindow:
@@ -111,7 +98,7 @@ def plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     sys.modules.update(
         {
             "agent": agent,
-            "agent.acp_client": acp,
+            "agent.acp_openai_bridge": bridge,
             "agent.account_usage": account_usage,
             "providers": providers,
             "providers.base": base,
@@ -125,7 +112,6 @@ def plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     sys.modules[module_name] = module
     try:
         spec.loader.exec_module(module)
-        module._assert_supported_agent_version = lambda *_args, **_kwargs: None  # type: ignore[attr-defined]
         yield module, registered
     finally:
         for name, previous in saved.items():
@@ -418,7 +404,10 @@ def test_case7b_fetch_account_usage_account_changed_against_fake(
     plugin: Any, make_fake: Any
 ) -> None:
     module, registered = plugin
-    module._save_fingerprint(module._fingerprint_path(), "0" * 16)
+    path = module._fingerprint_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("0" * 16 + "\n", encoding="utf-8")
+    path.chmod(0o600)
     identity = _identity()
     fake = make_fake(
         [

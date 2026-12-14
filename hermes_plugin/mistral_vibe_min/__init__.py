@@ -21,10 +21,14 @@ import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
-from agent import acp_client as _acp
-from agent.acp_client import ACPClient
+from agent.acp_openai_bridge import (
+    completion_to_stream_chunks,
+    extract_tool_calls_from_text,
+    render_tool_bridge_sections,
+)
 from providers import register_provider
 from providers.base import ProviderProfile
 
@@ -220,7 +224,7 @@ def _setting(key: str) -> str | None:
 
 def _hermes_root() -> str:
     """The hermes-agent checkout (parent of ``agent/``), from the imported module itself."""
-    source = getattr(_acp, "__file__", None)
+    source = getattr(sys.modules.get("providers"), "__file__", None)
     return str(Path(source).resolve().parents[1]) if source else ""
 
 
@@ -312,44 +316,6 @@ def _load_stored_fingerprint(path: Path) -> str | None:
     return content
 
 
-def _save_fingerprint(path: Path, fingerprint: str) -> None:
-    """First-bind only, published atomically via temp+link (mirror of core).
-
-    Readers see the complete binding or none; a different existing binding
-    is never replaced.
-    """
-    if not isinstance(fingerprint, str) or _FINGERPRINT_RE.fullmatch(fingerprint) is None:
-        raise ValueError("invalid fingerprint")
-    if path.is_symlink():
-        raise ValueError("fingerprint path is a symlink")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.tmp{os.getpid()}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            os.fchmod(handle.fileno(), 0o600)
-            handle.write(fingerprint + "\n")
-        try:
-            os.link(tmp, path)
-        except FileExistsError:
-            # Same binding already published? Tighten mode and finish.
-            existing_fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            with os.fdopen(existing_fd, encoding="utf-8") as handle:
-                existing = handle.read().strip()
-            if existing != fingerprint:
-                raise ValueError("fingerprint already bound to another account") from None
-            tighten_fd = os.open(path, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0))
-            try:
-                os.fchmod(tighten_fd, 0o600)
-            finally:
-                os.close(tighten_fd)
-    finally:
-        try:
-            tmp.unlink()
-        except FileNotFoundError:
-            pass
-
-
 def _allowed_child_env(base: Mapping[str, str], vibe_home: Path | None = None) -> dict[str, str]:
     """Filter `base` to the closed allowlist; force telemetry off (OWN-2).
 
@@ -386,95 +352,6 @@ def _check_agent_version(result: Any) -> None:
     if not isinstance(version, str) or version not in _SUPPORTED_AGENT_VERSIONS:
         supported = ", ".join(sorted(_SUPPORTED_AGENT_VERSIONS))
         raise RuntimeError(f"unsupported ACP agent version (supported: {supported})")
-
-
-def _assert_supported_agent_version(command: str, env: Mapping[str, str], cwd: str | None) -> None:
-    """Verify `command --version` is in the pinned window before spawning a turn."""
-    try:
-        completed = subprocess.run(
-            [command, "--version"],
-            cwd=cwd or ".",
-            env=dict(env),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            start_new_session=True,
-            check=False,
-        )
-    except Exception as exc:
-        raise RuntimeError("could not verify the vibe-acp version") from exc
-    if completed.returncode != 0:
-        raise RuntimeError("vibe-acp --version failed")
-    # Exact token match only: "3.2.1rc1" is not the pinned release.
-    tokens = _VERSION_RE.findall(f"{completed.stdout or ''}\n{completed.stderr or ''}")
-    if not any(token in _SUPPORTED_AGENT_VERSIONS for token in tokens):
-        supported = ", ".join(sorted(_SUPPORTED_AGENT_VERSIONS))
-        raise RuntimeError(f"unsupported vibe-acp version (supported: {supported})")
-
-
-def _evaluate_gate(
-    identity: Any, account: Any, stored_fingerprint: str | None = None
-) -> tuple[bool, str, str | None, float | None]:
-    """Mirror of `vibe_core.gate.evaluate` / `tests/fixtures/gate.md` (G1-G11 + G2).
-
-    G12 (cache) is unnecessary here (reads are always fresh); G13 concurrency
-    is enforced by the client around the prompt. Returns
-    (allow, reason, fingerprint, usage_percentage).
-    """
-    if not isinstance(identity, dict):
-        return False, "identity_missing", None, None
-    user_id = identity.get("id")
-    if not isinstance(user_id, str) or not user_id:
-        return False, "identity_missing", None, None
-
-    fingerprint = _compute_fingerprint(identity)
-    if fingerprint is None or (stored_fingerprint is not None and fingerprint != stored_fingerprint):
-        return False, "account_changed", fingerprint, None
-
-    if not isinstance(account, dict):
-        return False, "account_unavailable", fingerprint, None
-    status = account.get("status")
-    if status != "ready":
-        reason = f"account_{status}" if isinstance(status, str) and status else "account_unavailable"
-        return False, reason, fingerprint, None
-
-    plan = account.get("plan")
-    kind = plan.get("kind") if isinstance(plan, dict) else None
-    if kind != "chat":
-        reason = f"plan_{kind}" if isinstance(kind, str) and kind else "plan_unknown"
-        return False, reason, fingerprint, None
-    if not isinstance(plan.get("title"), str) or plan["title"] == "Team":
-        return False, "team_unsupported", fingerprint, None
-
-    api_key = account.get("apiKey")
-    if api_key is not None:
-        scope = api_key.get("scope") if isinstance(api_key, dict) else None
-        if scope != "vibe":
-            reason = f"key_scope_{scope}" if isinstance(scope, str) and scope else "key_scope_unknown"
-            return False, reason, fingerprint, None
-
-    budget = account.get("budget")
-    if not isinstance(budget, dict):
-        return False, "budget_unreadable", fingerprint, None
-    usage = budget.get("usagePercentage")
-    if isinstance(usage, bool) or not isinstance(usage, (int, float)):
-        return False, "budget_malformed", fingerprint, None
-    try:
-        usage_percentage = float(usage)
-    except OverflowError:
-        return False, "budget_malformed", fingerprint, None
-    if not math.isfinite(usage_percentage):
-        return False, "budget_malformed", fingerprint, None
-
-    payg_enabled = budget.get("paygEnabled")
-    if payg_enabled is True:
-        return False, "payg_enabled", fingerprint, usage_percentage
-    if payg_enabled is not False:
-        return False, "budget_malformed", fingerprint, usage_percentage
-
-    if usage_percentage >= 95:
-        return False, "reserve_reached", fingerprint, usage_percentage
-    return True, "ok", fingerprint, usage_percentage
 
 
 def models_from_config_options(config_options: Any) -> list[dict[str, str]]:
@@ -819,7 +696,7 @@ atexit.register(_persist_shutdown_owned)
 
 
 def _session_command() -> tuple[str, ...]:
-    # Same resolution as the ACPClient command (env override HMV_VIBE_ACP, else vibe-acp).
+    # The profile's process_command_env_vars override (HMV_VIBE_ACP), else vibe-acp.
     return ((os.environ.get("HMV_VIBE_ACP") or "").strip() or "vibe-acp",)
 
 
@@ -849,12 +726,67 @@ def _conversation_id() -> str:
         return ""
 
 
+# Hermes' ACP prompt rendering (agent/acp_client.py, MIT licence), copied so the plugin uses
+# only documented interfaces; render_tool_bridge_sections is Hermes' public bridge text.
+_ROLE_LABELS = {
+    "system": "System", "user": "User", "assistant": "Assistant", "tool": "Tool", "context": "Context",
+}
+_PROMPT_PREAMBLE = (
+    "You are being used as the active ACP agent backend for Hermes.",
+    "Use ACP capabilities to complete tasks.",
+    "IMPORTANT: If you take an action with a tool, you MUST output tool calls using "
+    "<tool_call>{...}</tool_call> blocks with JSON exactly in OpenAI function-call shape.",
+    "If no tool is needed, answer normally.",
+)
+_DEFAULT_TIMEOUT_S = 900.0
+
+
+def _render_message_content(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, dict):
+        if "text" in content:
+            return str(content.get("text") or "").strip()
+        if isinstance(content.get("content"), str):
+            return content["content"].strip()
+        return json.dumps(content, ensure_ascii=True)
+    if isinstance(content, list):
+        parts = [item if isinstance(item, str) else item["text"].strip() for item in content
+                 if isinstance(item, str) or (isinstance(item, dict) and isinstance(item.get("text"), str)
+                                              and item["text"].strip())]
+        return "\n".join(parts).strip()
+    return str(content).strip()
+
+
+def _format_messages_as_prompt(messages: list[dict[str, Any]], *, tools: Any = None, tool_choice: Any = None,
+                               **_: Any) -> str:
+    """The full first prompt: preamble, Hermes' tool bridge text, then the labelled transcript."""
+    sections: list[str] = [*_PROMPT_PREAMBLE, *render_tool_bridge_sections(tools, tool_choice)]
+    transcript = []
+    for message in (m for m in messages if isinstance(m, dict)):
+        role = str(message.get("role") or "unknown").strip().lower()
+        if rendered := _render_message_content(message.get("content")):
+            transcript.append(f"{_ROLE_LABELS.get(role, 'Context')}:\n{rendered}")
+    if transcript:
+        sections.append("Conversation transcript:\n\n" + "\n\n".join(transcript))
+    sections.append("Continue the conversation from the latest user request.")
+    return "\n\n".join(section.strip() for section in sections if section and section.strip())
+
+
+def _effective_timeout(timeout: Any) -> float:
+    """A float or httpx.Timeout-like object as wall-clock seconds (largest component wins)."""
+    if isinstance(timeout, (int, float)):
+        return float(timeout)
+    candidates = [getattr(timeout, attr, None) for attr in ("read", "write", "connect", "pool", "timeout")]
+    return max((float(v) for v in candidates if isinstance(v, (int, float))), default=_DEFAULT_TIMEOUT_S)
+
+
 def _message_digest(message: Any) -> str:
     if not isinstance(message, dict):
         return "-"
     material = {
         "role": message.get("role"),
-        "content": _acp._render_message_content(message.get("content")),
+        "content": _render_message_content(message.get("content")),
         "tool_calls": message.get("tool_calls"),
         "tool_call_id": message.get("tool_call_id"),
         "name": message.get("name"),
@@ -869,7 +801,7 @@ def _tools_digest(tools: Any, tool_choice: Any) -> str:
 
 def _render_delta(messages: list[Any]) -> str:
     """Hermes' transcript rendering for the appended messages only (assistant turns are Vibe's own)."""
-    labels = getattr(_acp, "_ROLE_LABELS", {})
+    labels = _ROLE_LABELS
     parts = []
     for message in messages:
         if not isinstance(message, dict):
@@ -877,7 +809,7 @@ def _render_delta(messages: list[Any]) -> str:
         role = str(message.get("role") or "unknown").strip().lower()
         if role == "assistant":
             continue
-        body = _acp._render_message_content(message.get("content"))
+        body = _render_message_content(message.get("content"))
         if body:
             parts.append(f"{labels.get(role, 'Context')}:\n{body}")  # always labelled: never a leading "/"
     return "\n\n".join(parts)
@@ -890,7 +822,7 @@ def _completion_from_reply(text: str, usage: dict[str, Any], model: str) -> Any:
         value = next((usage.get(n) for n in names if isinstance(usage.get(n), (int, float))), 0)
         return int(value)
 
-    tool_calls, cleaned = _acp._extract_tool_calls_from_text(text)
+    tool_calls, cleaned = extract_tool_calls_from_text(text)
     message = SimpleNamespace(content=cleaned, tool_calls=tool_calls, reasoning=None, reasoning_content=None,
                               reasoning_details=None)
     prompt_tokens = count("inputTokens", "input_tokens")
@@ -991,33 +923,54 @@ def _configured_model() -> str | None:
     return None
 
 
-class VibeACPClient(ACPClient):
+class VibeClient:
+    """OpenAI-client facade over Vibe ACP sessions: the shape ``create_client`` returns.
+
+    Every turn runs on a vibe_core ``PersistentSession`` -- the conversation's warm one
+    (setting ``persist``), the warm spare for an auxiliary call, else a one-shot session
+    closed after the turn. Each open passes the account gate and confirms the explicit
+    model before any prompt. Only documented Hermes interfaces are used.
+    """
+
+    HERMES_SKIP_TRANSPORT_WRAP = True
+    HERMES_SKIP_ASYNC_WRAP = True
     label = "Mistral Vibe"
-    default_command = "vibe-acp"
-    command_env_vars = ("HMV_VIBE_ACP",)
     marker_base_url = "acp://mistral-vibe"
     placeholder_model = "acp"
-    auth_required_hint = "Run: vibe --setup (as this user)."
     # Last account-gate verdict (OWN-5); diagnostics/tests surface.
     last_gate_allow: bool | None = None
     last_gate_reason: str = "not_evaluated"
     last_gate_payg_state: str = "n/a"
-    # G13: concurrent turns across all client instances in this process.
-    _in_flight_lock = threading.Lock()
-    _in_flight = 0
 
-    def _create_chat_completion(self, **kwargs: Any) -> Any:
-        completion = self._persistent_completion(**kwargs)
-        return completion if completion is not None else super()._create_chat_completion(**kwargs)
+    def __init__(self, *, api_key: str | None = None, base_url: str | None = None, **_: Any) -> None:
+        # Hermes also passes command/args: the session command is resolved like the pool's
+        # (HMV_VIBE_ACP, else vibe-acp) so a turn always matches the warm spare.
+        self.api_key = api_key or self.placeholder_model
+        self.base_url = base_url or self.marker_base_url
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create_chat_completion))
+        self.is_closed = False
+        self._persist_inflight: Any = None
 
-    def _persistent_completion(
+    def _create_chat_completion(
         self, *, model: str | None = None, messages: list[dict[str, Any]] | None = None, timeout: Any = None,
         tools: list[dict[str, Any]] | None = None, tool_choice: Any = None, stream: bool = False, **_: Any,
     ) -> Any:
-        """One completion on the conversation's persistent session; None = use the per-turn path."""
         model = str(model or "").strip()
+        if not model or model == self.placeholder_model:
+            raise RuntimeError(f"{self.label} requires an explicit model.")
+        messages = [m for m in (messages or []) if isinstance(m, dict)]
+        spec = _session_spec(model)
+        reply = self._pooled_turn(spec, model, messages, tools, tool_choice, timeout)
+        if reply is None:
+            reply = self._one_shot_turn(spec, model, messages, tools, tool_choice, timeout)
+        completion = _completion_from_reply(reply.text, reply.usage, model)
+        return completion_to_stream_chunks(completion) if stream else completion
+
+    def _pooled_turn(self, spec: Any, model: str, messages: list[dict[str, Any]], tools: Any,
+                     tool_choice: Any, timeout: Any) -> Any:
+        """The turn on a pooled session; None = no pool for it (one-shot path)."""
         settings = _persist_settings()
-        if settings is None or not model or model == self.placeholder_model:
+        if settings is None:
             return None
         auxiliary = _in_auxiliary_call()
         conversation_id = _conversation_id()
@@ -1026,21 +979,31 @@ class VibeACPClient(ACPClient):
         pool = _persist_pool(settings)
         if pool is None:
             return None
-        pool_mod = _vibe_core_module("session_pool")
-        spec = _session_spec(model)
-        messages = [m for m in (messages or []) if isinstance(m, dict)]
         try:
             if auxiliary:
-                reply = self._auxiliary_turn(pool, spec, model, messages, tools, tool_choice, timeout)
-            else:
-                with pool.conversation(f"{model}|{conversation_id}") as conv:
-                    reply = self._persistent_turn(pool, conv, spec, model, messages, tools, tool_choice,
-                                                  timeout)
-        except pool_mod.PoolFull:
+                return self._auxiliary_turn(pool, spec, model, messages, tools, tool_choice, timeout)
+            with pool.conversation(f"{model}|{conversation_id}") as conv:
+                return self._persistent_turn(pool, conv, spec, model, messages, tools, tool_choice, timeout)
+        except _vibe_core_module("session_pool").PoolFull:
             _persist_log(event="pool_full")
             return None
-        completion = _completion_from_reply(reply.text, reply.usage, model)
-        return _acp._completion_to_stream_chunks(completion) if stream else completion
+
+    def _one_shot_turn(self, spec: Any, model: str, messages: list[dict[str, Any]], tools: Any,
+                       tool_choice: Any, timeout: Any) -> Any:
+        """One session for this turn only (persist off, no conversation id, or a full pool)."""
+        text = _format_messages_as_prompt(messages, tools=tools, tool_choice=tool_choice)
+        session = _vibe_core_module("session_pool").PersistentSession(spec)
+        try:
+            reply = self._prompt_cancellable(session, text, timeout)
+        finally:
+            session.close()
+        self._note_gate(reply)
+        return reply
+
+    def _note_gate(self, reply: Any) -> None:
+        self.last_gate_allow = reply.gate.allow
+        self.last_gate_reason = reply.gate.reason
+        self.last_gate_payg_state = reply.gate.payg_state
 
     def _persistent_turn(self, pool: Any, conv: Any, spec: Any, model: str, messages: list[dict[str, Any]],
                          tools: Any, tool_choice: Any, timeout: Any) -> Any:
@@ -1067,7 +1030,7 @@ class VibeACPClient(ACPClient):
             else:
                 state.clear()
                 mode = pool.open_session(conv, spec)
-                text = _acp._format_messages_as_prompt(
+                text = _format_messages_as_prompt(
                     messages, model=model, tools=tools, tool_choice=tool_choice)
             session = conv.session
             ready = time.monotonic()
@@ -1083,9 +1046,7 @@ class VibeACPClient(ACPClient):
             _persist_log(event="cancelled", mode=mode, prompt_s=round(reply.prompt_s, 2))
             return reply
         state.update(spec=spec, tools=tools_digest, digests=digests)
-        self.last_gate_allow = reply.gate.allow
-        self.last_gate_reason = reply.gate.reason
-        self.last_gate_payg_state = reply.gate.payg_state
+        self._note_gate(reply)
         _persist_log(event="completion", mode=mode, reason=reason, n_msgs=len(messages),
                      prompt_chars=len(text), setup_s=round(ready - began, 2),
                      prompt_s=round(reply.prompt_s, 2),
@@ -1098,7 +1059,7 @@ class VibeACPClient(ACPClient):
                         tools: Any, tool_choice: Any, timeout: Any) -> Any:
         """A one-shot call (title, summary...): a fresh session on the warm spare, never a conversation's."""
         began = time.monotonic()
-        text = _acp._format_messages_as_prompt(messages, model=model, tools=tools, tool_choice=tool_choice)
+        text = _format_messages_as_prompt(messages, model=model, tools=tools, tool_choice=tool_choice)
         try:
             with pool.borrow(spec) as (session, mode):
                 ready = time.monotonic()
@@ -1107,9 +1068,7 @@ class VibeACPClient(ACPClient):
             _persist_log(event="aux_failed", error=type(exc).__name__,
                          reason=getattr(exc, "gate_reason", None) or getattr(exc, "category", None))
             raise
-        self.last_gate_allow = reply.gate.allow
-        self.last_gate_reason = reply.gate.reason
-        self.last_gate_payg_state = reply.gate.payg_state
+        self._note_gate(reply)
         _persist_log(event="aux_completion", mode=mode, n_msgs=len(messages), prompt_chars=len(text),
                      setup_s=round(ready - began, 2), prompt_s=round(reply.prompt_s, 2),
                      tokens={k: v for k, v in reply.usage.items() if isinstance(v, (int, float))},
@@ -1122,7 +1081,7 @@ class VibeACPClient(ACPClient):
             with session.lock:
                 if self._cancel_event().is_set():
                     raise InterruptedError("cancelled before the prompt was sent")
-                return session.prompt(text, timeout=_acp._effective_timeout(timeout))
+                return session.prompt(text, timeout=_effective_timeout(timeout))
         finally:
             self._persist_inflight = None
 
@@ -1144,246 +1103,22 @@ class VibeACPClient(ACPClient):
             session.cancel()
 
     def close(self) -> None:
-        # Hermes closes the client to interrupt a turn: stop a persistent prompt in flight
-        # (its session is then discarded). Idle pooled sessions are not this client's.
-        session = getattr(self, "_persist_inflight", None)
+        # Hermes closes the client after a turn or to interrupt one: stop a prompt still in
+        # flight (its session is then discarded). Idle pooled sessions are not this client's.
+        session = self._persist_inflight
         if session is not None:
             session.close()
-        super().close()
+        self.is_closed = True
 
-    @staticmethod
-    def _terminate_process(proc: subprocess.Popen[str]) -> None:
-        """Hermes' release path must kill the child's OWN group (OWN-3):
-        terminating only the leader PID can leave grandchildren running."""
-        _stop_owned_group(proc)
-
-    def _acquire_turn_slot(self, usage_percentage: float | None) -> None:
-        # G13 deviation (declared): tests/fixtures/gate.md G13 waits up to a timeout;
-        # here the slot refuse is immediate (Hermes bounds the completion
-        # itself). The counter is process-wide, hence conservative across
-        # independent accounts served by one Hermes process.
-        limit = 1 if (usage_percentage is not None and usage_percentage >= 80) else 2
-        with self._in_flight_lock:
-            if type(self)._in_flight >= limit:
-                raise RuntimeError(f"{self.label} account gate refused (busy); the turn was not started.")
-            type(self)._in_flight += 1
-
-    def _release_turn_slot(self) -> None:
-        with self._in_flight_lock:
-            type(self)._in_flight = max(0, type(self)._in_flight - 1)
-
-    def _run_prompt_via_turnclient(
-        self, turn_client_cls: Any, prompt_text: str, requested_model: str, timeout_seconds: float
-    ) -> tuple[str, str]:
-        """Shipped turn path: vibe_core TurnClient + bridge_server subprocess.
-
-        The bridge backend runs in a subprocess under the Hermes interpreter
-        with HERMES_HOME=<profile> and PYTHONPATH=<hermes-agent root>, so
-        `bridge_server.make_hermes_backend` can import Hermes' real tools.
-        Persona text itself reaches the model through the prompt Hermes
-        already rendered; the generated agent profile contributes the
-        bridge-only rules and disabled builtins.
-        """
-        bridge_entry = _bridge_entry()
-        client = turn_client_cls(
-            vibe_home=_profile_vibe_home(),
-            model=requested_model,
-            thinking="low",
-            agent="hermes",
-            persona="",
-            bridge_server=bridge_entry,
-            timeout=float(timeout_seconds),
-            allow_billable=True,
-        )
-        result = client.run_turn(prompt_text)
-        self.last_gate_allow = bool(getattr(result, "gate_allow", False))
-        self.last_gate_reason = str(getattr(result, "gate_reason", "ok"))
-        self.last_gate_payg_state = str(getattr(result, "gate_payg_state", "n/a"))
-        return (getattr(result, "text", "") or "", "")
-
-    def _build_child_env(self) -> dict[str, str]:
-        """Child env from Hermes' parent env, closed allowlist (OWN-2).
-
-        Mirrors `vibe_core.runtime.scrub_env` (manual sync, see
-        `_allowed_child_env`): an explicit credential-named variable in the
-        environment overrides the signed-in Vibe credential and moves the
-        turn onto the API allowance (REVIEW §11, HIGH), and a config can
-        declare *any* env name to read a key from -- only a closed
-        allowlist is immune to both.
-        """
-        # Resolve the profile home ONCE per client: spawn env and the
-        # fingerprint binding must refer to the same home for this turn
-        # even if the profile's settings change mid-turn.
-        resolved_home = getattr(self, "_resolved_vibe_home", None)
-        if resolved_home is None:
-            resolved_home = _profile_vibe_home()
-            self._resolved_vibe_home = resolved_home  # type: ignore[attr-defined]
-        return _allowed_child_env(_acp._build_subprocess_env(), vibe_home=resolved_home)
-
-    # Override spawn because ACPClient has no per-instance child-environment hook.
-    def _spawn(self) -> subprocess.Popen[str]:
-        if _acp._acp_supported(self._acp_command, self._acp_args) is False:
-            preview = " ".join(self._acp_args[:3]) if self._acp_args else "(none)"
-            raise RuntimeError(
-                f"ACP transport not supported by '{self._acp_command}': `{preview}` is rejected "
-                "as an unknown option. " + self.unsupported_transport_hint
-            )
-        # Pinned version window (OWN-17): Hermes' _session discards the
-        # initialize result, so verify the binary version before spawning.
-        _assert_supported_agent_version(self._acp_command, self._build_child_env(), self._acp_cwd)
-        try:
-            from hermes_cli._subprocess_compat import windows_hide_flags
-
-            proc = subprocess.Popen(
-                [self._acp_command] + self._acp_args,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                cwd=self._acp_cwd,
-                env=self._build_child_env(),
-                creationflags=windows_hide_flags(),
-                # Own process group (REVIEW §11, CRITICAL): nothing we or Hermes
-                # do to this child's group can reach Hermes' own group.
-                start_new_session=True,
-            )
-        except FileNotFoundError as exc:
-            raise RuntimeError(
-                f"Could not start {self.label} command '{self._acp_command}'. {self._missing_command_hint()}"
-            ) from exc
-        if proc.stdin is None or proc.stdout is None:
-            proc.kill()
-            raise RuntimeError(f"{self.label} process did not expose stdin/stdout pipes.")
-        with self._active_process_lock:
-            self._active_processes.add(proc)
-            self.is_closed = False
-        _OWNED.add(proc)
-        return proc
-
-    # Override prompt handling so every inference requires an echoed explicit model selection.
-    def _run_prompt(
-        self, prompt_text: str, *, timeout_seconds: float, model: str | None = None
-    ) -> tuple[str, str]:
-        requested_model = str(model or "").strip()
-        if not requested_model or requested_model == self.placeholder_model:
-            raise RuntimeError(f"{self.label} requires an explicit model.")
-
-        # Preferred shipped path (M3): the vibe_core TurnClient owns the
-        # whole turn lifecycle (generated profile, gate, echoes, bridge
-        # permission policy). When vibe_core is not importable in the
-        # Hermes process (plugin copied alone without the package), fall
-        # back to the Hermes ACPClient session path below.
-        try:
-            _TurnClient = _vibe_core_module("client").TurnClient
-        except Exception:
-            _TurnClient = None  # type: ignore[assignment]
-        if _TurnClient is not None:
-            return self._run_prompt_via_turnclient(
-                _TurnClient, prompt_text, requested_model, timeout_seconds
-            )
-
-        with self._session(timeout_seconds) as (session, request):
-            # Account gate before anything else in the session (OWN-5):
-            # fail closed on any read failure; never reach session/prompt
-            # on a refusal. `_evaluate_gate` mirrors vibe_core.gate /
-            # tests/fixtures/gate.md including G2 (persisted fingerprint, first bind wins).
-            gate_session_id = session.get("sessionId") if isinstance(session, dict) else None
-            gate_identity: Any = None
-            gate_account: Any = None
-            gate_usage: float | None = None
-            try:
-                if not isinstance(gate_session_id, str) or not gate_session_id:
-                    raise RuntimeError("session has no sessionId")
-                stored_fingerprint = _load_stored_fingerprint(
-                    _fingerprint_path(getattr(self, "_resolved_vibe_home", None))
-                )
-                gate_identity = request("_identity/read", {"sessionId": gate_session_id})
-                gate_account = request("_account/read", {"sessionId": gate_session_id})
-                gate_allow, gate_reason, gate_fingerprint, gate_usage = _evaluate_gate(
-                    gate_identity, gate_account, stored_fingerprint
-                )
-            except ValueError:
-                gate_allow, gate_reason, gate_fingerprint = False, "account_changed", None
-            except Exception:
-                gate_allow, gate_reason, gate_fingerprint = False, "account_unavailable", None
-            gate_budget = gate_account.get("budget") if isinstance(gate_account, dict) else None
-            gate_payg = gate_budget.get("paygEnabled") if isinstance(gate_budget, dict) else None
-            self.last_gate_allow = gate_allow
-            self.last_gate_reason = gate_reason
-            self.last_gate_payg_state = (
-                "unverified"
-                if gate_allow and gate_payg is False
-                else "enabled"
-                if gate_payg is True
-                else "n/a"
-            )
-            if not gate_allow:
-                raise RuntimeError(
-                    f"{self.label} account gate refused ({gate_reason}); the turn was not started."
-                )
-            if stored_fingerprint is None and gate_fingerprint is not None:
-                try:
-                    _save_fingerprint(
-                        _fingerprint_path(getattr(self, "_resolved_vibe_home", None)),
-                        gate_fingerprint,
-                    )
-                except Exception as exc:
-                    raise RuntimeError(
-                        f"{self.label} account gate refused (fingerprint_unwritable); "
-                        "the turn was not started."
-                    ) from exc
-            self._acquire_turn_slot(gate_usage)
-            try:
-                return self._prompt_after_gate(session, request, requested_model, prompt_text)
-            finally:
-                self._release_turn_slot()
-
-    def _prompt_after_gate(
-        self, session: dict[str, Any], request: Any, requested_model: str, prompt_text: str
-    ) -> tuple[str, str]:
-        selection = _acp._model_selection_request(
-            session,
-            requested_model,
-            placeholder=self.placeholder_model,
-            disabled=self.model_entry_disabled,
-        )
-        if selection is None or selection[0] != "session/set_config_option":
-            raise RuntimeError(f"{self.label} could not select model {requested_model!r}.")
-        method, params = selection
-        result = request(method, params)
-        config_id = str(params.get("configId") or "model")
-        options = result.get("configOptions") if isinstance(result, dict) else None
-        if not isinstance(options, list):
-            raise RuntimeError(f"{self.label} did not echo the selected model.")
-        echoed_model = next(
-            (
-                option.get("currentValue")
-                for option in options
-                if isinstance(option, dict) and option.get("id") == config_id
-            ),
-            None,
-        )
-        if echoed_model != requested_model:
-            raise RuntimeError(f"{self.label} did not confirm requested model {requested_model!r}.")
-
-        text_parts: list[str] = []
-        reasoning_parts: list[str] = []
-        request(
-            "session/prompt",
-            {"sessionId": session["sessionId"], "prompt": [{"type": "text", "text": prompt_text}]},
-            text_parts=text_parts,
-            reasoning_parts=reasoning_parts,
-        )
-        return "".join(text_parts), "".join(reasoning_parts)
+    def list_models(self, *, timeout_seconds: float = 15.0) -> list[str]:
+        """Model ids from a throwaway, non-billable ``session/new``."""
+        return [m["id"] for m in (_PROFILE.discover_models() or [])]
 
 
 class VibeProviderProfile(ProviderProfile):
     # Override client construction to select Hermes' stdio ACP transport.
-    def create_client(self, **client_kwargs: Any) -> VibeACPClient:
-        return VibeACPClient(**client_kwargs)
+    def create_client(self, **client_kwargs: Any) -> VibeClient:
+        return VibeClient(**client_kwargs)
 
     def setup_status(self) -> dict[str, Any]:
         """Hermes setup probe; never raises (degrades to a detail string)."""
@@ -1589,8 +1324,7 @@ class VibeProviderProfile(ProviderProfile):
         )
 
 
-register_provider(
-    VibeProviderProfile(
+_PROFILE = VibeProviderProfile(
         name=PROVIDER_NAME,
         display_name="Mistral Vibe ACP",
         auth_type="external_process",
@@ -1599,7 +1333,7 @@ register_provider(
         base_url="acp://mistral-vibe",
         supports_model_listing=False,
         fallback_models=("deepseek-v4-1-flash-1017",),
-    )
 )
+register_provider(_PROFILE)
 
 _persist_prewarm_at_load()
