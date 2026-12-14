@@ -1,0 +1,3 @@
+{"kind":"meta","name":"schema_drift_extra_fields","description":"Unknown fields are ignored while known gate fields remain valid"}
+{"kind":"respond","method":"_identity/read","result":{"id":"user-fake-1","email":"fake@example.invalid","organization":{"id":"org-fake-1","name":"Fake Org","futureOrgField":"ignored"},"futureIdentityField":{"anything":true}}}
+{"kind":"respond","method":"_account/read","result":{"status":"ready","plan":{"kind":"chat","title":"Individual","futurePlanField":42},"budget":{"usagePercentage":20.0,"paygEnabled":false,"futureBudgetField":"ignored"},"futureAccountField":[1,2,3]}}

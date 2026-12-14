@@ -1,0 +1,3 @@
+{"kind":"meta","name":"ok_chat_vibe_other_identity","description":"Personal chat plan for a different fake identity"}
+{"kind":"respond","method":"_identity/read","result":{"id":"user-fake-2","email":"other@example.invalid","organization":{"id":"org-fake-2","name":"Other Fake Org"}}}
+{"kind":"respond","method":"_account/read","result":{"status":"ready","plan":{"kind":"chat","title":"Individual"},"budget":{"usagePercentage":20.0,"paygEnabled":false}}}

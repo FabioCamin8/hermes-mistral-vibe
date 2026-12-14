@@ -1,0 +1,3 @@
+{"kind":"meta","name":"hang_account","description":"Account read never responds"}
+{"kind":"respond","method":"_identity/read","result":{"id":"user-fake-1","organization":{"id":"org-fake-1"}}}
+{"kind":"hang","method":"_account/read"}

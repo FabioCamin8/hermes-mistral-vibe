@@ -1,0 +1,3 @@
+{"kind":"meta","name":"budget_malformed","description":"Budget usage percentage is malformed"}
+{"kind":"respond","method":"_identity/read","result":{"id":"user-fake-1","organization":{"id":"org-fake-1"}}}
+{"kind":"respond","method":"_account/read","result":{"status":"ready","plan":{"kind":"chat","title":"Individual"},"budget":{"usagePercentage":"unknown","paygEnabled":false}}}

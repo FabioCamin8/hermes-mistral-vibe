@@ -1,0 +1,3 @@
+{"kind":"meta","name":"key_scope_workspace","description":"Account key is scoped to a workspace"}
+{"kind":"respond","method":"_identity/read","result":{"id":"user-fake-1","organization":{"id":"org-fake-1"}}}
+{"kind":"respond","method":"_account/read","result":{"status":"ready","plan":{"kind":"chat","title":"Individual"},"apiKey":{"preview":"fake…","scope":"workspace"},"budget":{"usagePercentage":20.0,"paygEnabled":false}}}

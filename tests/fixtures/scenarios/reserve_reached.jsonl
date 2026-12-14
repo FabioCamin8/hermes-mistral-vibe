@@ -1,0 +1,3 @@
+{"kind":"meta","name":"reserve_reached","description":"Usage has reached the inclusive 95 percent reserve"}
+{"kind":"respond","method":"_identity/read","result":{"id":"user-fake-1","organization":{"id":"org-fake-1"}}}
+{"kind":"respond","method":"_account/read","result":{"status":"ready","plan":{"kind":"chat","title":"Individual"},"budget":{"usagePercentage":95.0,"paygEnabled":false}}}

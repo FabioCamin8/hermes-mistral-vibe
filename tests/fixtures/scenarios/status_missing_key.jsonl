@@ -1,0 +1,3 @@
+{"kind":"meta","name":"status_missing_key","description":"Account status reports a missing key"}
+{"kind":"respond","method":"_identity/read","result":{"id":"user-fake-1","organization":{"id":"org-fake-1"}}}
+{"kind":"respond","method":"_account/read","result":{"status":"missing_key"}}

@@ -1,0 +1,4 @@
+# D3 variant C (lead): Hermes tools reach the model only as MCP tools; every Vibe 3.2.1 builtin is disabled.
+# Install as ~/.vibe/agents/hmv-mcp.toml. `cron` (app_server tool, schedules prompts persisted with the session) added after D3 run c3.
+instructions = """Hermes provides the memory and todo_list tools through its MCP server. Use them directly when the user's request needs them, in one call per change. Do not inspect files or the working directory, do not write notes anywhere else, and answer normally when no tool is needed."""
+disabled_tools = ["ask_user_question", "bash", "cron", "edit", "grep", "read_file", "skill", "task", "todo", "web_fetch", "web_search", "write_file"]

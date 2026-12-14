@@ -1,0 +1,6 @@
+{"kind":"meta","name":"prompt_tool_call","description":"Redacted prompt with one tool call update"}
+{"kind":"respond","method":"session/new","result":{"sessionId":"fake-tool-session","configOptions":[]}}
+{"kind":"respond","method":"session/set_config_option","times":3,"result":{"configOptions":[{"id":"model","currentValue":"deepseek-v4-1-flash-1017"},{"id":"thinking","currentValue":"low"},{"id":"mode","currentValue":"ask"}]}}
+{"kind":"respond","method":"_identity/read","result":{"id":"user-fake-tool"}}
+{"kind":"respond","method":"_account/read","result":{"status":"ready","plan":{"kind":"chat","title":"Individual"},"budget":{"usagePercentage":20.0,"paygEnabled":false}}}
+{"kind":"respond","method":"session/prompt","notify":[{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-tool-session","update":{"sessionUpdate":"tool_call","title":"Read file","kind":"read","rawInput":{"name":"read_file","path":"notes.txt","content":"MUST NOT BE OUTPUT"}}}}],"result":{"stopReason":"end_turn","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}

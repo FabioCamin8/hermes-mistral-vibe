@@ -1,0 +1,3 @@
+{"kind":"meta","name":"status_unavailable","description":"Account status is unavailable"}
+{"kind":"respond","method":"_identity/read","result":{"id":"user-fake-1","organization":{"id":"org-fake-1"}}}
+{"kind":"respond","method":"_account/read","result":{"status":"unavailable"}}

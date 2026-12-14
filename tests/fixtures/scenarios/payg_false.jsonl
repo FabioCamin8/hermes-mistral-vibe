@@ -1,0 +1,3 @@
+{"kind":"meta","name":"payg_false","description":"PAYG is reported false but remains unverified"}
+{"kind":"respond","method":"_identity/read","result":{"id":"user-fake-1","organization":{"id":"org-fake-1"}}}
+{"kind":"respond","method":"_account/read","result":{"status":"ready","plan":{"kind":"chat","title":"Individual"},"budget":{"usagePercentage":20.0,"paygEnabled":false}}}

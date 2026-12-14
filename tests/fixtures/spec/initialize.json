@@ -1,0 +1,40 @@
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "result": {
+    "agentCapabilities": {
+      "auth": {
+        "logout": {}
+      },
+      "loadSession": true,
+      "mcpCapabilities": {
+        "http": true,
+        "sse": false
+      },
+      "promptCapabilities": {
+        "audio": false,
+        "embeddedContext": true,
+        "image": true
+      },
+      "sessionCapabilities": {
+        "close": {},
+        "delete": {},
+        "fork": {},
+        "list": {}
+      }
+    },
+    "agentInfo": {
+      "name": "@mistralai/mistral-vibe",
+      "title": "Mistral Vibe",
+      "version": "3.2.1"
+    },
+    "authMethods": [
+      {
+        "description": "Sign into Mistral Vibe through your Mistral AI Studio account.",
+        "id": "browser-auth",
+        "name": "Sign in through Mistral AI Studio"
+      }
+    ],
+    "protocolVersion": 1
+  }
+}

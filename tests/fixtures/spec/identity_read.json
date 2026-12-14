@@ -1,0 +1,18 @@
+{
+  "id": 4,
+  "jsonrpc": "2.0",
+  "result": {
+    "email": "<redacted>",
+    "firstName": "<redacted>",
+    "id": "h:000000000001",
+    "lastName": "<redacted>",
+    "organization": {
+      "id": "h:000000000002",
+      "name": "<redacted>"
+    },
+    "workspace": {
+      "id": "h:000000000003",
+      "name": "<redacted>"
+    }
+  }
+}
