@@ -124,6 +124,17 @@ turns 0.9–1.2 s, first turn of a new conversation 1.7 s from the spare, a
 compression summary 4–8 s on the spare; a cold session start ~8 s when no
 spare is ready (13 s before the bytecode cache).
 
+Throughput (DeepSeek flash, medians of 3 runs, `scripts/bench_tps.py`, billable):
+
+| Path | ~50 tokens | ~500 tokens | ~2000 tokens |
+|---|---|---|---|
+| Hermes gateway API, first visible text = whole turn | 3.3 s | 4.9 s | 13.4 s |
+| `vibe-acp` direct, first text / whole turn | 0.9 / 1.4 s | 2.9 / 5.6 s | 9.4 / 19.1 s |
+| `vibe -p` CLI, new process per prompt | 13.8 s | 16.8 s | 26.7 s |
+
+The model generates at about 185 tokens/s (reasoning included). Hermes does not stream
+`acp://` providers yet, so a reply appears when the turn ends.
+
 ## Known limits
 
 - **Only four Hermes tools are bridged:** `memory`, `todo_list`,

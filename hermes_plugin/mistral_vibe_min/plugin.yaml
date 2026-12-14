@@ -1,5 +1,5 @@
 name: mistral-vibe-subscription-provider
 kind: model-provider
-version: 0.2.0
+version: 0.4.0
 description: Hermes provider for your Mistral Vibe subscription via stock vibe-acp (ACP), one account per person
 author: Fabio Camin8
