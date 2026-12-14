@@ -392,3 +392,26 @@ def test_on_update_sees_each_notification_of_the_turn(make_spec):
     kinds = [((n.get("params") or {}).get("update") or {}).get("sessionUpdate") for n in seen]
     assert kinds == ["agent_message_chunk"] and reply.text == "OK"
     assert session.transport.client.on_notification is None
+
+
+def test_tool_timeline_keeps_metadata_only():
+    from vibe_core.session_pool import _tool_timeline
+
+    def update(**fields):
+        return {"method": "session/update", "params": {"update": fields}}
+
+    updates = [
+        update(sessionUpdate="tool_call", toolCallId="t1", kind="other", title="hmv_bridge_memory",
+               rawInput={"content": "private note"}, status="pending"),
+        update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "x"}),
+        update(sessionUpdate="tool_call_update", toolCallId="t1", status="completed",
+               content=[{"type": "content", "content": {"type": "text", "text": "secret output"}}]),
+        update(sessionUpdate="tool_call", toolCallId="t2", kind="read",
+               title="Reading /home/someone/notes.txt"),
+    ]
+    timeline = _tool_timeline(updates, [10.0, 10.5, 11.25, 12.0])
+    assert timeline == [
+        {"kind": "other", "name": "hmv_bridge_memory", "status": "completed", "duration_s": 1.25},
+        {"kind": "read", "duration_s": 0.0},  # a free-text title is never kept
+    ]
+    assert "private" not in json.dumps(timeline) and "secret" not in json.dumps(timeline)

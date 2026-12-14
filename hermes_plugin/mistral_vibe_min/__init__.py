@@ -839,6 +839,12 @@ def _completion_from_reply(text: str, usage: dict[str, Any], model: str) -> Any:
     )
 
 
+def _tools_field(reply: Any) -> dict[str, Any]:
+    """Tool-call metadata for the log line (Hermes has no provider hook to show it yet)."""
+    tools = getattr(reply, "tools", None)
+    return {"tools": tools} if tools else {}
+
+
 _TOOL_CALL_OPEN = "<tool_call>"
 
 
@@ -1080,13 +1086,19 @@ class VibeClient:
     def _one_shot_turn(self, spec: Any, model: str, messages: list[dict[str, Any]], tools: Any,
                        tool_choice: Any, timeout: Any) -> Any:
         """One session for this turn only (persist off, no conversation id, or a full pool)."""
+        began = time.monotonic()
         text = _format_messages_as_prompt(messages, tools=tools, tool_choice=tool_choice)
         session = _vibe_core_module("session_pool").PersistentSession(spec)
         try:
+            ready = time.monotonic()
             reply = self._prompt_cancellable(session, text, timeout)
         finally:
             session.close()
         self._note_gate(reply)
+        _persist_log(event="completion", mode="one_shot", n_msgs=len(messages), prompt_chars=len(text),
+                     setup_s=round(ready - began, 2), prompt_s=round(reply.prompt_s, 2),
+                     tokens={k: v for k, v in reply.usage.items() if isinstance(v, (int, float))},
+                     **_tools_field(reply))
         return reply
 
     def _note_gate(self, reply: Any) -> None:
@@ -1141,7 +1153,7 @@ class VibeClient:
                      prompt_s=round(reply.prompt_s, 2),
                      ttft_s=None if reply.ttft_s is None else round(reply.ttft_s, 2),
                      tokens={k: v for k, v in reply.usage.items() if isinstance(v, (int, float))},
-                     **pool.stats())
+                     **_tools_field(reply), **pool.stats())
         return reply
 
     def _auxiliary_turn(self, pool: Any, spec: Any, model: str, messages: list[dict[str, Any]],
@@ -1161,7 +1173,7 @@ class VibeClient:
         _persist_log(event="aux_completion", mode=mode, n_msgs=len(messages), prompt_chars=len(text),
                      setup_s=round(ready - began, 2), prompt_s=round(reply.prompt_s, 2),
                      tokens={k: v for k, v in reply.usage.items() if isinstance(v, (int, float))},
-                     **pool.stats())
+                     **_tools_field(reply), **pool.stats())
         return reply
 
     def _prompt_cancellable(self, session: Any, text: str, timeout: Any) -> Any:

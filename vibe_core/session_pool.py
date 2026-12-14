@@ -22,6 +22,7 @@ own a ``SessionPool`` and serialize work per conversation through
 from __future__ import annotations
 
 import logging
+import re
 import shlex
 import tempfile
 import threading
@@ -40,6 +41,7 @@ from .client import (
     _collect_prompt_updates,
     _config_value,
     _slots_for,
+    _tool_call_id_of,
     _validate_prompt_text,
 )
 from .failures import classify_failure
@@ -120,6 +122,36 @@ class SessionReply:
     prompt_s: float
     ttft_s: float | None
     gate: GateDecision
+    tools: list[dict[str, Any]] = field(default_factory=list)
+
+
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+
+
+def _tool_timeline(updates: list[dict[str, Any]], times: list[float]) -> list[dict[str, Any]]:
+    """Metadata of this turn's tool calls: kind, bare tool name, last status, seconds from first
+    to last update. Never arguments, output or free-text titles."""
+    calls: dict[str, dict[str, Any]] = {}
+    for notification, at in zip(updates, times, strict=False):
+        update = (notification.get("params") or {}).get("update") or {}
+        if update.get("sessionUpdate") not in ("tool_call", "tool_call_update"):
+            continue
+        call_id = _tool_call_id_of(update)
+        if call_id is None:
+            continue
+        call = calls.setdefault(call_id, {"first": at, "last": at})
+        call["last"] = at
+        for key in ("kind", "status"):
+            if isinstance(update.get(key), str):
+                call[key] = update[key]
+        title = update.get("title")
+        if isinstance(title, str) and _TOOL_NAME.fullmatch(title):
+            call["name"] = title
+    return [
+        {**{k: v for k, v in c.items() if k in ("kind", "name", "status")},
+         "duration_s": round(c["last"] - c["first"], 2)}
+        for c in calls.values()
+    ]
 
 
 class PersistentSession:
@@ -333,6 +365,7 @@ class PersistentSession:
                 None,
             )
             reply_text, usage_update, tool_calls = _collect_prompt_updates(updates)
+            tools = _tool_timeline(updates, times)
             _note_context_window(self.spec.model, updates)
             # A long-lived session must not grow without bound; the policy only needs this turn's.
             del client.notifications[:], client.notification_times[:]
@@ -341,7 +374,7 @@ class PersistentSession:
         self.last_used = self._clock()
         usage = result.get("usage") if isinstance(result.get("usage"), dict) else (usage_update or {})
         stop = result.get("stopReason") if isinstance(result.get("stopReason"), str) else None
-        return SessionReply(reply_text, usage, tool_calls, stop, ended - began, ttft, decision)
+        return SessionReply(reply_text, usage, tool_calls, stop, ended - began, ttft, decision, tools)
 
     def cancel(self) -> bool:
         """Ask Vibe to stop the running prompt. Called WITHOUT ``lock`` (from another thread).

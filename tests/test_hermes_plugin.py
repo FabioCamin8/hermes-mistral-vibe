@@ -804,6 +804,25 @@ def test_stream_yields_deltas_as_vibe_sends_them_and_hides_tool_call_text(persis
     assert all("tool_call" not in (d.content or "") for d in deltas)
 
 
+def test_completion_log_carries_tool_metadata(persist: Any, monkeypatch: Any) -> None:
+    module, client, pools, home = persist
+    client._create_chat_completion(model=_MODEL, messages=_turns(("user", "hi")))
+    session = _session_of(pools)
+    original = session.prompt
+
+    def prompt(text: str, **kwargs: Any) -> Any:
+        reply = original(text, **kwargs)
+        reply.tools = [{"kind": "other", "name": "hmv_bridge_memory", "status": "completed",
+                        "duration_s": 0.4}]
+        return reply
+
+    session.prompt = prompt
+    client._create_chat_completion(model=_MODEL, messages=_turns(("user", "hi"), ("assistant", "reply 1"),
+                                                                 ("user", "remember")))
+    log = [json.loads(line) for line in (home / "logs" / "hmv-persist.log").read_text().splitlines()]
+    assert "tools" not in log[0] and log[-1]["tools"][0]["name"] == "hmv_bridge_memory"
+
+
 def test_marker_prefix_len_holds_back_only_a_possible_tag_start(plugin: Any) -> None:
     module, _, _ = plugin
     assert module._marker_prefix_len("abc <tool_") == len("<tool_")
