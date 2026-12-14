@@ -1091,6 +1091,21 @@ def test_persist_usage_is_read_from_the_live_pool(persist: Any, monkeypatch: Any
     assert module._persist_account_snapshot() is None
 
 
+def test_profile_context_length_comes_from_the_window_vibe_reported(persist: Any) -> None:
+    module, _, _, _ = persist
+    import vibe_core.session_pool as pool_mod
+
+    profile = module.VibeProviderProfile(name="t", auth_type="external_process")
+    old = dict(pool_mod._CONTEXT_WINDOWS)
+    pool_mod._CONTEXT_WINDOWS["deepseek-x"] = 400000
+    try:
+        assert profile.get_model_context_length("deepseek-x") == 400000
+        assert profile.get_model_context_length("never-seen") is None  # Hermes' own lookup applies
+    finally:
+        pool_mod._CONTEXT_WINDOWS.clear()
+        pool_mod._CONTEXT_WINDOWS.update(old)
+
+
 def test_child_env_carries_the_private_bytecode_cache(plugin: Any, monkeypatch: Any, tmp_path: Any) -> None:
     module, _, _ = plugin
     monkeypatch.setenv("HMV_PYCACHE_DIR", str(tmp_path / "pyc"))

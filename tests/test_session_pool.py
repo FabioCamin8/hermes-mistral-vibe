@@ -335,3 +335,18 @@ def test_spec_change_does_not_hand_out_a_mismatched_spare(make_spec):
             assert conv.session.spec.model == "other-model" and conv.session.echoes["model"] == "other-model"
     finally:
         pool.shutdown()
+
+
+def test_context_window_is_taken_from_vibe_usage_updates():
+    import vibe_core.session_pool as sp
+
+    def update(**fields):
+        return {"method": "session/update", "params": {"update": {"sessionUpdate": "usage_update", **fields}}}
+
+    sp._CONTEXT_WINDOWS.pop("model-x", None)
+    assert sp.context_window("model-x") is None
+    sp._note_context_window("model-x", [update(used=0), update(size=True), {"bogus": 1}])
+    assert sp.context_window("model-x") is None  # no size, or not a real number
+    sp._note_context_window("model-x", [update(used=0, size=400000)])
+    assert sp.context_window("model-x") == 400000
+    sp._CONTEXT_WINDOWS.pop("model-x", None)

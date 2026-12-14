@@ -92,6 +92,25 @@ def _thaw_bridge(frozen: tuple[tuple[str, Any], ...] | None) -> dict[str, Any] |
     return entry
 
 
+# Context window per model as Vibe reports it (``usage_update.size``, sent before the first prompt
+# and with every turn). Hermes' own catalogue can disagree with the window Vibe actually serves.
+_CONTEXT_WINDOWS: dict[str, int] = {}
+
+
+def context_window(model: str) -> int | None:
+    """The context window Vibe reported for *model* in this process, or None if not seen yet."""
+    return _CONTEXT_WINDOWS.get(model)
+
+
+def _note_context_window(model: str, notifications: list[dict[str, Any]]) -> None:
+    for notification in notifications:
+        params = notification.get("params") if isinstance(notification, dict) else None
+        update = (params.get("update") if isinstance(params, dict) else None) or {}
+        size = update.get("size") if update.get("sessionUpdate") == "usage_update" else None
+        if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+            _CONTEXT_WINDOWS[model] = size
+
+
 @dataclass
 class SessionReply:
     text: str
@@ -202,6 +221,7 @@ class PersistentSession:
                     self._read_account, stored_fingerprint=self._stored_fingerprint, clock=self._clock
                 )
             self.decision = self._require_gate()
+            _note_context_window(spec.model, transport.client.notifications)
             transport.enable_prompt()
         except TurnError:
             raise
@@ -307,6 +327,7 @@ class PersistentSession:
                 None,
             )
             reply_text, usage_update, tool_calls = _collect_prompt_updates(updates)
+            _note_context_window(self.spec.model, updates)
             # A long-lived session must not grow without bound; the policy only needs this turn's.
             del client.notifications[:], client.notification_times[:]
         finally:

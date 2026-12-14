@@ -1415,6 +1415,13 @@ class VibeProviderProfile(ProviderProfile):
             "login_command": login_argv,
         }
 
+    def get_model_context_length(self, model: str) -> int | None:
+        """The window Vibe itself reports for *model* (seen by a live session), else Hermes' lookup."""
+        try:
+            return _vibe_core_module("session_pool").context_window(str(model))
+        except Exception:
+            return None
+
     def discover_models(self) -> list[dict[str, str]] | None:
         """Catalogue from a throwaway `session/new`; None falls back to fallback_models."""
         try:
