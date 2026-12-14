@@ -20,39 +20,34 @@ users; whether unattended/scheduled assistant use is covered is not
 officially documented. See `../SECURITY.md` for the security model and residual
 risks.
 
-**Status:** preview. The plugin's own ACP client (`vibe_core/client.py`) is used
-for turns when the `vibe_core` package is importable in the Hermes interpreter
-(install it into that interpreter, e.g. copy `vibe_core/` into its
-site-packages — zero dependencies); without it the provider falls back to
-Hermes' ACP session path. A bridge memory write has been verified end-to-end on
-a test profile. Treat the install layout below as a preview, not a finished
-product.
+**Status:** preview. Turns run through the plugin's own ACP client
+(`vibe_core`), which `scripts/install-plugin.sh` vendors into the plugin
+directory, so nothing has to be installed into the interpreter Hermes runs on.
+Without it the provider falls back to Hermes' ACP session path (no bridge).
 
 ## Requirements
 
 - A Hermes Agent install with profiles (the plugin registers the provider
   `mistral-vibe`).
-- `mistral-vibe` **3.2.1** (pinned), installed so `vibe` and `vibe-acp` are on
-  `PATH`, e.g. `uv tool install mistral-vibe==3.2.1`. The plugin checks
-  the agent version and refuses other versions.
+- `mistral-vibe` **3.2.3** or **3.2.1** (pinned), installed so `vibe` and
+  `vibe-acp` are on `PATH`, e.g. `uv tool install mistral-vibe==3.2.3`. The
+  plugin checks the agent version and refuses other versions.
 - Python 3.11+ (the interpreter Hermes itself runs on).
 - Your own Mistral account with a Vibe subscription. No API key is needed or
   used — do not set `MISTRAL_API_KEY` for this plugin.
 
 ## Install
 
-Copy the plugin into the profile you want to use it with. In this repository
-the directory is still called `mistral_vibe_min`; rename it to
-`mistral-vibe-subscription` as you copy (until the repo directory is renamed
-in integration):
+From the repository root, into the profile you want to use it with:
 
 ```bash
-mkdir -p "$HERMES_HOME/profiles/<profile>/plugins/model-providers"
-cp -r mistral_vibe_min \
-  "$HERMES_HOME/profiles/<profile>/plugins/model-providers/mistral-vibe-subscription/"
+scripts/install-plugin.sh "$HERMES_HOME/profiles/<profile>"
 ```
 
-(Replace `<profile>` with your Hermes profile name, e.g. `vibe-test`.)
+It installs `plugins/model-providers/mistral-vibe-subscription/` with
+`vibe_core/` inside, and moves any previous install to
+`<profile>/plugin-backups/` (move it back to roll back). Hermes picks up the
+new version for new sessions.
 
 ## Sign in (your own account, per profile)
 
@@ -88,6 +83,34 @@ last-used model across processes that share a `VIBE_HOME` — another reason
 each profile keeps its own). `/usage` reports the Vibe subscription window
 for the signed-in account.
 
+## Persistent sessions (faster turns)
+
+Off by default. Add to the profile's `.env`:
+
+```bash
+HMV_PERSIST=1
+# optional
+HMV_PERSIST_MAX_SESSIONS=2   # conversations kept warm (plus one spare)
+HMV_PERSIST_IDLE_S=600       # close a conversation's process after this idle time
+HMV_PERSIST_MODEL=<model>    # model to pre-warm (default: the profile's model.default)
+```
+
+Each Hermes conversation (`HERMES_SESSION_ID`) gets one `vibe-acp` process
+and one ACP session. The first completion sends Hermes' full prompt; later
+ones send only what Hermes appended (the new user message or tool results),
+so history, compaction and prompt cache stay in Vibe. A conversation gets a
+fresh session with the full prompt when its history no longer matches what
+was sent (edit, retry, Hermes compression), when the toolset changes, or
+after a failed turn. Hermes' auxiliary calls (titles, summaries) use the
+per-turn path. In the gateway a spare session is pre-warmed when the plugin
+loads, so a new conversation's first turn is warm too; a plugin update
+retires the previous version's processes. Turn metadata (never text) is
+logged to `<profile>/logs/hmv-persist.log`.
+
+Measured on one host (DeepSeek flash, through the Hermes gateway API): next
+turns 0.9–1.2 s, first turn of a new conversation 1.7 s from the spare, a
+bridge tool turn 7.3 s; cold start ~15 s when no spare is ready.
+
 ## Known limits
 
 - **Only four Hermes tools are bridged:** `memory`, `todo_list`,
@@ -99,8 +122,10 @@ for the signed-in account.
   subscription tokens, but your allowance drains faster per turn.
 - **Transport:** ACP only. The app-server transport is not used until
   Mistral confirms in writing that it is acceptable for this client type.
-- **Version pin:** only `mistral-vibe` 3.2.1 is supported; the plugin
-  refuses to run against other agent versions.
+- **Version pin:** only `mistral-vibe` 3.2.3 and 3.2.1 are supported; the
+  plugin refuses to run against other agent versions.
+- **No streaming:** Hermes does not stream `acp://` providers; replies arrive
+  whole.
 - **Policy claim, stated honestly:** documented mechanism, one seat per
   person. No broader compliance is claimed; open questions are tracked with
   the maintainer.

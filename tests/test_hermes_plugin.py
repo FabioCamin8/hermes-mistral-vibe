@@ -1,6 +1,7 @@
 import contextlib
 import dataclasses
 import importlib.util
+import json
 import math
 import os
 import stat
@@ -126,6 +127,9 @@ def plugin(tmp_path: Any, monkeypatch: Any) -> Any:
 
         def model_entry_disabled(self, entry: dict[str, Any]) -> bool:
             return False
+
+        def close(self) -> None:
+            self.is_closed = True
 
         @contextlib.contextmanager
         def _session(self, timeout_seconds: float, *, allow_file_requests: bool = True):
@@ -919,3 +923,202 @@ def test_run_prompt_uses_turnclient_when_available(plugin: Any, monkeypatch: Any
     assert {e["name"] for e in bridge["env"]} == {"PATH", "HERMES_HOME", "PYTHONPATH"}
     assert client.last_gate_allow is True
     assert client.last_gate_reason == "ok"
+
+
+# --- persistent sessions (HMV_PERSIST=1) ---------------------------------------------------------
+
+
+class _FakeSession:
+    opened = 0
+
+    def __init__(self, spec: Any) -> None:
+        type(self).opened += 1
+        self.spec = spec
+        self.lock = threading.Lock()
+        self.prompts: list[str] = []
+        self.closed = False
+        self.fail = False
+        self.opened_at = time.monotonic()
+        self.gate_age = 0.0
+
+    @property
+    def alive(self) -> bool:
+        return not self.closed
+
+    def prompt(self, text: str, *, timeout: Any = None) -> Any:
+        if self.fail:
+            self.closed = True
+            raise RuntimeError("transport failure (crash)")
+        self.prompts.append(text)
+        gate = SimpleNamespace(allow=True, reason="ok", payg_state="unverified")
+        return SimpleNamespace(text=f"reply {len(self.prompts)}", gate=gate, prompt_s=0.1, ttft_s=0.05,
+                               usage={"inputTokens": 100, "outputTokens": 3, "cachedReadTokens": 90})
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def persist(plugin: Any, monkeypatch: Any, tmp_path: Any) -> Any:
+    module, registered, _ = plugin
+    monkeypatch.delitem(sys.modules, "vibe_core.client")  # the real vibe_core for these tests
+    import vibe_core.session_pool as pool_mod
+
+    home = tmp_path / "profile"
+    home.mkdir()
+    (home / ".env").write_text("HMV_PERSIST=1\n", encoding="utf-8")
+    monkeypatch.setattr(module, "_hermes_home", lambda: home)
+    monkeypatch.setattr(module, "_conversation_id", lambda: "session-1")
+    monkeypatch.setattr(module, "_in_auxiliary_call", lambda: False)
+    acp = module._acp
+    acp._ROLE_LABELS = {"system": "System", "user": "User", "assistant": "Assistant", "tool": "Tool"}
+    acp._render_message_content = lambda content: str(content or "").strip()
+    acp._format_messages_as_prompt = lambda messages, **_: "FULL:" + "|".join(
+        str(m["content"]) for m in messages)
+    acp._extract_tool_calls_from_text = lambda text: ([], text)
+    acp._completion_to_stream_chunks = lambda completion: ["chunk", completion]
+    acp._effective_timeout = lambda timeout: 30.0
+    pools: list[Any] = []
+
+    def make_pool(settings: Any) -> Any:
+        if not pools:
+            pools.append(pool_mod.SessionPool(spare=False, reap_interval_s=3600, factory=_FakeSession))
+        return pools[0]
+
+    monkeypatch.setattr(module, "_persist_pool", make_pool)
+    _FakeSession.opened = 0
+    yield module, registered[0].create_client(), pools, home
+    for pool in pools:
+        pool.shutdown()
+
+
+def _turns(*pairs: tuple[str, str]) -> list[dict[str, Any]]:
+    return [{"role": role, "content": content} for role, content in pairs]
+
+
+def _session_of(pools: list[Any]) -> Any:
+    return next(iter(pools[0]._conversations.values())).session
+
+
+def test_persist_sends_full_prompt_once_then_only_the_delta(persist: Any) -> None:
+    module, client, pools, home = persist
+    history = _turns(("system", "sys"), ("user", "hi"))
+    first = client._create_chat_completion(model=_MODEL, messages=history)
+    assert first.choices[0].message.content == "reply 1"
+    assert first.usage.prompt_tokens == 100 and first.usage.prompt_tokens_details.cached_tokens == 90
+    history += _turns(("assistant", "reply 1"), ("user", "again"))
+    client._create_chat_completion(model=_MODEL, messages=history)
+    history += [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]},
+                {"role": "tool", "content": "result", "tool_call_id": "c1"}]
+    chunks = client._create_chat_completion(model=_MODEL, messages=history, stream=True)
+    assert chunks[0] == "chunk"
+    session = _session_of(pools)
+    assert session.prompts == ["FULL:sys|hi", "User:\nagain", "Tool:\nresult"]
+    assert _FakeSession.opened == 1 and client.last_gate_allow is True
+    log = [json.loads(line) for line in (home / "logs" / "hmv-persist.log").read_text().splitlines()]
+    assert [e["mode"] for e in log] == ["cold", "reuse", "reuse"]
+    assert all("again" not in json.dumps(e) and "result" not in json.dumps(e) for e in log)  # metadata only
+
+
+def test_persist_edited_history_or_new_tools_reopen_with_full_prompt(persist: Any) -> None:
+    module, client, pools, _ = persist
+    history = _turns(("user", "hi"))
+    client._create_chat_completion(model=_MODEL, messages=history)
+    first = _session_of(pools)
+    edited = _turns(("user", "hi, edited"), ("assistant", "reply 1"), ("user", "next"))
+    client._create_chat_completion(model=_MODEL, messages=edited)
+    second = _session_of(pools)
+    assert first.closed and second is not first and second.prompts == ["FULL:hi, edited|reply 1|next"]
+    edited += _turns(("assistant", "reply 1"), ("user", "more"))
+    client._create_chat_completion(model=_MODEL, messages=edited, tools=[{"name": "new_tool"}])
+    assert second.closed and _FakeSession.opened == 3
+
+
+def test_persist_failed_turn_discards_the_session(persist: Any) -> None:
+    module, client, pools, _ = persist
+    history = _turns(("user", "hi"))
+    client._create_chat_completion(model=_MODEL, messages=history)
+    _session_of(pools).fail = True
+    history += _turns(("assistant", "reply 1"), ("user", "again"))
+    with pytest.raises(RuntimeError):
+        client._create_chat_completion(model=_MODEL, messages=history)
+    assert _session_of(pools) is None
+    # Hermes' retry: a fresh session with the full prompt
+    client._create_chat_completion(model=_MODEL, messages=history)
+    assert _session_of(pools).prompts == ["FULL:hi|reply 1|again"]
+
+
+def test_persist_off_auxiliary_or_no_session_id_use_per_turn_path(persist: Any, monkeypatch: Any) -> None:
+    module, client, pools, home = persist
+    calls = []
+    monkeypatch.setattr(module.ACPClient, "_create_chat_completion",
+                        lambda self, **kw: calls.append(kw) or "TURN", raising=False)
+    assert client._create_chat_completion(model="acp", messages=[]) == "TURN"
+    monkeypatch.setattr(module, "_in_auxiliary_call", lambda: True)
+    assert client._create_chat_completion(model=_MODEL, messages=_turns(("user", "title?"))) == "TURN"
+    monkeypatch.setattr(module, "_in_auxiliary_call", lambda: False)
+    monkeypatch.setattr(module, "_conversation_id", lambda: "")
+    assert client._create_chat_completion(model=_MODEL, messages=_turns(("user", "x"))) == "TURN"
+    (home / ".env").write_text("HMV_PERSIST=0\n", encoding="utf-8")
+    monkeypatch.setattr(module, "_conversation_id", lambda: "session-1")
+    assert client._create_chat_completion(model=_MODEL, messages=_turns(("user", "x"))) == "TURN"
+    assert len(calls) == 4 and _FakeSession.opened == 0
+
+
+def test_persist_close_interrupts_a_prompt_in_flight(persist: Any) -> None:
+    module, client, pools, _ = persist
+    client._create_chat_completion(model=_MODEL, messages=_turns(("user", "hi")))
+    session = _session_of(pools)
+    client._persist_inflight = session
+    client.close()
+    assert session.closed
+    client._persist_inflight = None
+    client.close()  # nothing in flight: pooled sessions are untouched
+
+
+def test_persist_registry_newer_plugin_version_wins(plugin: Any, monkeypatch: Any, tmp_path: Any) -> None:
+    module, _, _ = plugin
+    monkeypatch.delitem(sys.modules, "vibe_core.client")
+    monkeypatch.setattr(module, "_hermes_home", lambda: tmp_path)
+    registry = module._PERSIST_REGISTRY
+    monkeypatch.setattr(registry, "pools", {})
+    settings = {"max_sessions": 1, "idle_s": 60}
+    mine = module._persist_pool(settings)
+    assert module._persist_pool(settings) is mine
+    monkeypatch.setattr(module, "_PERSIST_GENERATION", module._PERSIST_GENERATION + 1)  # a reloaded copy
+    newer = module._persist_pool(settings)
+    assert newer is not mine and mine.closed
+    monkeypatch.setattr(module, "_PERSIST_GENERATION", module._PERSIST_GENERATION - 2)  # a stale copy
+    assert module._persist_pool(settings) is None and not newer.closed
+    newer.shutdown()
+
+
+def test_bridge_python_prefers_the_environment_venv(plugin: Any, monkeypatch: Any, tmp_path: Any) -> None:
+    module, _, _ = plugin
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    venv = tmp_path / "env" / "venv"
+    site = venv / "lib" / version / "site-packages"
+    site.mkdir(parents=True)
+    (venv / "bin").mkdir()
+    (venv / "bin" / "python").write_text("", encoding="utf-8")
+    monkeypatch.setattr(module, "_profile_env_value", lambda name: None)
+    monkeypatch.setattr(sys, "path", ["/nowhere", str(site)])
+    assert module._bridge_python() == sys.executable  # no pyvenv.cfg: not a venv
+    (venv / "pyvenv.cfg").write_text("home = /x\n", encoding="utf-8")
+    assert module._bridge_python() == str(venv / "bin" / "python")
+    monkeypatch.setattr(module, "_profile_env_value", lambda name: "/opt/py/bin/python3")
+    assert module._bridge_python() == "/opt/py/bin/python3"
+
+
+def test_persist_events_log_to_the_creating_profile(plugin: Any, monkeypatch: Any, tmp_path: Any) -> None:
+    module, _, _ = plugin
+    monkeypatch.delitem(sys.modules, "vibe_core.client")
+    profile, other = tmp_path / "profile", tmp_path / "main"
+    monkeypatch.setattr(module, "_hermes_home", lambda: profile)
+    monkeypatch.setattr(module._PERSIST_REGISTRY, "pools", {})
+    pool = module._persist_pool({"max_sessions": 1, "idle_s": 60})
+    monkeypatch.setattr(module, "_hermes_home", lambda: other)  # a worker thread sees no profile context
+    pool._on_event(event="spare_ready", setup_s=1.0)
+    pool.shutdown()
+    assert "spare_ready" in (profile / "logs" / "hmv-persist.log").read_text(encoding="utf-8")
+    assert not (other / "logs").exists()

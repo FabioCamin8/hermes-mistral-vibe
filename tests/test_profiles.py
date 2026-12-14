@@ -48,7 +48,15 @@ def test_render_agent_toml_disables_every_builtin_including_cron():
     source_toml = tomllib.loads(
         (Path(__file__).parents[1] / "tests" / "fixtures" / "d3_mcp_agent.toml").read_text(encoding="utf-8")
     )
-    assert parsed["disabled_tools"] == source_toml["disabled_tools"] == list(DISABLED_BUILTIN_TOOLS)
+    base = source_toml["disabled_tools"]
+    assert parsed["disabled_tools"] == list(DISABLED_BUILTIN_TOOLS)
+    assert parsed["disabled_tools"][: len(base)] == base
+    # 3.2.3 harness additions (measured on a lean agent: the bridge keeps working without them).
+    assert set(parsed["disabled_tools"][len(base) :]) == {
+        "compact_context", "connector_web_search", "create_goal", "get_goal", "open_url",
+        "sdk_agent", "unified_harness_scratchpad", "update_goal",
+    }
+    assert "tools.mcp_hmv_bridge.<name>" in parsed["instructions"]
     assert "cron" in parsed["disabled_tools"]
     assert "enabled_tools" not in parsed
     assert "You are Hermes." in parsed["instructions"]

@@ -27,6 +27,16 @@ DISABLED_BUILTIN_TOOLS: tuple[str, ...] = (
     "web_fetch",
     "web_search",
     "write_file",
+    # Added by the 3.2.3 harness. `run_typescript` and `search_tool_functions` are not listed:
+    # they carry the MCP bridge in 3.2.3 and disabling them has no effect (measured).
+    "compact_context",
+    "connector_web_search",
+    "create_goal",
+    "get_goal",
+    "open_url",
+    "sdk_agent",
+    "unified_harness_scratchpad",
+    "update_goal",
 )
 
 # Hermes tools exposed to the model only through the MCP bridge (by design).
@@ -40,7 +50,9 @@ _BRIDGE_RULES = (
     "and only confirm completion from the tool result. Never merely say that "
     "something was saved, removed, or completed without calling the tool. "
     "You have no native shell or file tools and must not claim to use any; "
-    "when no bridge tool is needed, answer normally."
+    "when no bridge tool is needed, answer normally. "
+    "The bridge tools are already loaded (in run_typescript as tools.mcp_hmv_bridge.<name>): "
+    "call them directly and do not search for them."
 )
 
 # Standalone hook script (stdlib only, run by Vibe as a shell command).

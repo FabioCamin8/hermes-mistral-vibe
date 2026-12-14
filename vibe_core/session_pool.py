@@ -1,0 +1,553 @@
+"""Long-lived ACP sessions: one ``vibe-acp`` process + one gated session per conversation.
+
+``TurnClient`` pays a full process start, ``session/new``, config echoes and the
+account gate on every turn (~4-15 s). Here those costs are paid once per
+conversation, or ahead of time by a pre-warmed spare, and each turn sends only
+the new text: history, compaction and prompt cache stay inside Vibe.
+
+Guarantees kept from ``TurnClient``:
+- the same open sequence (profile, auth, session/new with the bridge, agent/mode/
+  model/thinking echoes, gate AFTER the echoes, fingerprint first-bind) and the
+  same bridge permission policy;
+- nothing is prompted unless the gate allows: the decision is re-checked before
+  every prompt (cached at most ``GateConfig.cache_ttl_s``; the reaper refreshes
+  idle sessions so a turn rarely waits for it);
+- the per-home in-process concurrency slot (G13, cap 2).
+
+Not here: anything Hermes-specific (conversation ids, message deltas). Callers
+own a ``SessionPool`` and serialize work per conversation through
+``SessionPool.conversation``.
+"""
+
+from __future__ import annotations
+
+import logging
+import shlex
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .acp import AcpError
+from .client import (
+    AcpTransport,
+    TurnError,
+    TurnPolicy,
+    _collect_prompt_updates,
+    _config_value,
+    _slots_for,
+    _validate_prompt_text,
+)
+from .failures import classify_failure
+from .gate import AccountGate, GateDecision, load_fingerprint, save_fingerprint
+from .profiles import HOOK_SCRIPT, write_profile
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class SessionSpec:
+    """Everything that makes two sessions interchangeable (a spare must match exactly)."""
+
+    vibe_home: Path
+    model: str
+    agent: str = "hermes"
+    thinking: str = "low"
+    persona: str | None = ""
+    bridge_server: tuple[tuple[str, Any], ...] | None = None  # frozen mcpServers entry, see freeze_bridge
+    command: tuple[str, ...] = ("vibe-acp",)
+    timeout: float = 900.0
+
+
+def freeze_bridge(entry: dict[str, Any] | None) -> tuple[tuple[str, Any], ...] | None:
+    """Hashable form of one ``mcpServers`` entry (dict with name/command/args/env list)."""
+    if entry is None:
+        return None
+    frozen: list[tuple[str, Any]] = []
+    for key in sorted(entry):
+        value = entry[key]
+        if key == "env":
+            value = tuple((str(e["name"]), str(e["value"])) for e in value)
+        elif isinstance(value, list):
+            value = tuple(value)
+        frozen.append((key, value))
+    return tuple(frozen)
+
+
+def _thaw_bridge(frozen: tuple[tuple[str, Any], ...] | None) -> dict[str, Any] | None:
+    if frozen is None:
+        return None
+    entry: dict[str, Any] = {}
+    for key, value in frozen:
+        if key == "env":
+            entry[key] = [{"name": n, "value": v} for n, v in value]
+        elif isinstance(value, tuple):
+            entry[key] = list(value)
+        else:
+            entry[key] = value
+    return entry
+
+
+@dataclass
+class SessionReply:
+    text: str
+    usage: dict[str, Any]
+    tool_calls: list[dict[str, Any]]
+    stop_reason: str | None
+    prompt_s: float
+    ttft_s: float | None
+    gate: GateDecision
+
+
+class PersistentSession:
+    """One ``vibe-acp`` process holding one configured, gated ACP session.
+
+    Not thread-safe by itself: ``SessionPool`` serializes callers via ``lock``.
+    """
+
+    def __init__(self, spec: SessionSpec, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self.spec = spec
+        self.lock = threading.Lock()
+        self._clock = clock
+        self.opened_at = clock()
+        self.last_used = self.opened_at
+        self.closed = False
+        self.session_id: str | None = None
+        self.echoes: dict[str, Any] = {}
+        self.fingerprint_path = spec.vibe_home.parent / ".hmv-identity-fingerprint"
+        self._tmp = tempfile.TemporaryDirectory(prefix="hmv-session-")
+        bridge = _thaw_bridge(spec.bridge_server)
+        bridge_name = bridge.get("name") if bridge else None
+        self.transport = AcpTransport(
+            list(spec.command),
+            vibe_home=spec.vibe_home,
+            cwd=self._tmp.name,
+            timeout=spec.timeout,
+            policy=TurnPolicy(bridge_server_name=bridge_name if isinstance(bridge_name, str) else None),
+        )
+        try:
+            self._open(bridge)
+        except BaseException:
+            self.close()
+            raise
+
+    # -- open ---------------------------------------------------------------------------------
+    def _open(self, bridge: dict[str, Any] | None) -> None:
+        spec, transport = self.spec, self.transport
+        try:
+            if spec.persona is not None:
+                write_profile(
+                    spec.vibe_home,
+                    spec.persona,
+                    profile_hook_command(spec.vibe_home, spec.model),
+                    HOOK_SCRIPT,
+                )
+            transport.start()
+            auth = transport.auth_status()
+            if not isinstance(auth, dict) or auth.get("authenticated") is not True:
+                raise TurnError("not signed in: _auth/status did not report authenticated")
+            created = transport.new_session(self._tmp.name, [bridge] if bridge is not None else [])
+            session_id = created.get("sessionId") if isinstance(created, dict) else None
+            if not isinstance(session_id, str) or not session_id:
+                raise TurnError("session/new returned no session id")
+            self.session_id = session_id
+            transport.policy.set_expected_session(session_id)
+            options = created.get("configOptions") if isinstance(created, dict) else None
+            available = (
+                {o.get("id") for o in options if isinstance(o, dict)} if isinstance(options, list) else set()
+            )
+            if "agent" not in available:
+                raise TurnError(
+                    f"agent config option unavailable for agent {spec.agent!r}",
+                    gate_reason="agent_unavailable",
+                )
+            # Echoes FIRST, gate SECOND (same order and reason as TurnClient).
+            for config_id, expected in (
+                ("agent", spec.agent),
+                ("mode", "ask"),
+                ("model", spec.model),
+                ("thinking", spec.thinking),
+            ):
+                echoed = _config_value(transport.set_config(session_id, config_id, expected), config_id)
+                self.echoes[config_id] = echoed
+                if echoed != expected:
+                    raise TurnError(
+                        f"config echo mismatch for {config_id}: expected {expected!r}",
+                        gate_reason="config_echo_mismatch",
+                    )
+            try:
+                self._stored_fingerprint = load_fingerprint(self.fingerprint_path)
+            except (ValueError, OSError) as exc:
+                raise TurnError("stored account fingerprint invalid", gate_reason="account_changed") from exc
+            self.gate = AccountGate(
+                self._read_account, stored_fingerprint=self._stored_fingerprint, clock=self._clock
+            )
+            self.decision = self._require_gate()
+            transport.enable_prompt()
+        except TurnError:
+            raise
+        except (AcpError, OSError, RuntimeError, ValueError) as exc:
+            category = classify_failure(str(exc))
+            raise TurnError(f"transport failure ({category})", category=category) from exc
+
+    def _read_account(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        assert self.session_id is not None
+        return self.transport.identity(self.session_id), self.transport.account(self.session_id)
+
+    def _require_gate(self) -> GateDecision:
+        decision = self.gate.check()
+        if not decision.allow:
+            raise TurnError(f"account gate refused: {decision.reason}", gate_reason=decision.reason)
+        if self._stored_fingerprint is None and decision.fingerprint is not None:
+            try:
+                save_fingerprint(self.fingerprint_path, decision.fingerprint)
+            except (ValueError, OSError) as exc:
+                raise TurnError(
+                    "failed to persist account fingerprint; turn not started", gate_reason=decision.reason
+                ) from exc
+            self._stored_fingerprint = decision.fingerprint
+        return decision
+
+    # -- use ----------------------------------------------------------------------------------
+    @property
+    def alive(self) -> bool:
+        proc = self.transport.proc
+        return not self.closed and proc is not None and proc.poll() is None
+
+    @property
+    def gate_age(self) -> float:
+        last = getattr(self.gate, "_last_success", None)
+        return float("inf") if last is None else self._clock() - last
+
+    def refresh_gate(self) -> GateDecision:
+        """Re-read identity + account now (non-billable). Caller holds ``lock``."""
+        self.gate._last_success = None  # noqa: SLF001 -- force a fresh read through the cache
+        self.decision = self.gate.check()
+        return self.decision
+
+    def prompt(
+        self, text: str, *, timeout: float | None = None, busy_timeout_s: float = 30.0
+    ) -> SessionReply:
+        """One billable ``session/prompt`` with only *text*. Caller holds ``lock``.
+
+        Any failure after the prompt was sent leaves the session unusable (``closed``):
+        the caller discards it, never retries on it.
+        """
+        _validate_prompt_text(text)
+        if not self.alive:
+            raise TurnError("session process is not running", category="crash")
+        decision = self._require_gate()
+        slots = _slots_for(str(self.spec.vibe_home.resolve()))
+        if not slots.acquire(timeout=busy_timeout_s):
+            raise TurnError("account gate refused: busy (concurrent turn limit)", gate_reason="busy")
+        client = self.transport.client
+        try:
+            start = len(client.notifications)
+            began = self._clock()
+            try:
+                result = self.transport.prompt(self.session_id, text, timeout=timeout or self.spec.timeout)
+            except BaseException as exc:
+                self.close()
+                if isinstance(exc, (AcpError, OSError, RuntimeError)):
+                    category = classify_failure(str(exc))
+                    raise TurnError(f"transport failure ({category})", category=category) from exc
+                raise
+            ended = self._clock()
+            updates = client.notifications[start:]
+            times = client.notification_times[start:]
+            ttft = next(
+                (
+                    t - began
+                    for n, t in zip(updates, times, strict=False)
+                    if ((n.get("params") or {}).get("update") or {}).get("sessionUpdate")
+                    == "agent_message_chunk"
+                ),
+                None,
+            )
+            reply_text, usage_update, tool_calls = _collect_prompt_updates(updates)
+            # A long-lived session must not grow without bound; the policy only needs this turn's.
+            del client.notifications[:], client.notification_times[:]
+        finally:
+            slots.release()
+        self.last_used = self._clock()
+        usage = result.get("usage") if isinstance(result.get("usage"), dict) else (usage_update or {})
+        stop = result.get("stopReason") if isinstance(result.get("stopReason"), str) else None
+        return SessionReply(reply_text, usage, tool_calls, stop, ended - began, ttft, decision)
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        if self.session_id is not None:
+            try:
+                self.transport.close_session(self.session_id)
+            except Exception:
+                pass
+        try:
+            self.transport.close()  # kills the process group and reaps the child
+        except Exception:
+            pass
+        self._tmp.cleanup()
+
+
+def profile_hook_command(vibe_home: Path, model: str) -> str:
+    """The hook command line TurnClient writes into the generated profile."""
+    return shlex.join(
+        ["python3", str(vibe_home / "hooks" / "hmv_hook.py"), str(vibe_home / "hooks.log"), model, "mcp_"]
+    )
+
+
+class PoolFull(Exception):
+    """Every slot holds a busy conversation: the caller should use the per-turn path."""
+
+
+@dataclass
+class Conversation:
+    key: str
+    session: PersistentSession | None = None
+    state: dict[str, Any] = field(default_factory=dict)  # owned by the caller (e.g. message digests)
+    busy: bool = False
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    last_used: float = 0.0
+
+
+class SessionPool:
+    """Conversations -> persistent sessions, plus one pre-warmed spare.
+
+    At most ``max_sessions`` conversation processes plus one spare exist. A
+    reaper thread closes conversations idle for ``idle_s``, refreshes the gate of
+    idle sessions older than ``gate_refresh_s``, recycles a spare older than
+    ``spare_max_age_s`` and rebuilds the spare. ``shutdown`` closes everything
+    (busy sessions as soon as their turn ends).
+    """
+
+    def __init__(
+        self,
+        *,
+        max_sessions: int = 2,
+        spare: bool = True,
+        idle_s: float = 600.0,
+        spare_max_age_s: float = 3600.0,
+        gate_refresh_s: float = 240.0,
+        reap_interval_s: float = 15.0,
+        factory: Callable[[SessionSpec], PersistentSession] = PersistentSession,
+        clock: Callable[[], float] = time.monotonic,
+        on_event: Callable[..., None] | None = None,
+    ) -> None:
+        self.max_sessions = max(1, int(max_sessions))
+        self.spare_enabled = spare
+        self.idle_s, self.spare_max_age_s = idle_s, spare_max_age_s
+        self.gate_refresh_s, self.reap_interval_s = gate_refresh_s, reap_interval_s
+        self._factory, self._clock = factory, clock
+        self._on_event = on_event or (lambda **_: None)
+        self._lock = threading.Lock()
+        self._conversations: dict[str, Conversation] = {}
+        self._spare: PersistentSession | None = None
+        self._spare_spec: SessionSpec | None = None
+        self._spare_building = False
+        self._closed = False
+        self._stop = threading.Event()
+        self._reaper: threading.Thread | None = None
+
+    # -- lifecycle ----------------------------------------------------------------------------
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def start(self) -> None:
+        with self._lock:
+            if self._reaper is None and not self._closed:
+                self._reaper = threading.Thread(
+                    target=self._reap_loop, name="hmv-session-reaper", daemon=True
+                )
+                self._reaper.start()
+
+    def prewarm(self, spec: SessionSpec) -> None:
+        """Remember *spec* as the spare's shape and build the spare in the background."""
+        with self._lock:
+            if self._spare_spec != spec and self._spare is not None:
+                stale, self._spare = self._spare, None
+                threading.Thread(target=stale.close, daemon=True).start()
+            self._spare_spec = spec
+        self.start()
+        self._ensure_spare()
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._stop.set()
+            spare, self._spare = self._spare, None
+            idle = [c for c in self._conversations.values() if not c.busy]
+            for conv in idle:
+                self._conversations.pop(conv.key, None)
+        for session in ([spare] if spare else []) + [c.session for c in idle if c.session]:
+            session.close()
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "conversations": len(self._conversations),
+                "busy": sum(c.busy for c in self._conversations.values()),
+                "spare": int(self._spare is not None),
+            }
+
+    # -- conversations ------------------------------------------------------------------------
+    @contextmanager
+    def conversation(self, key: str) -> Iterator[Conversation]:
+        """Hold *key*'s conversation exclusively (same-conversation calls queue here).
+
+        Raises ``PoolFull`` when a new conversation would exceed ``max_sessions`` and
+        every existing one is busy.
+        """
+        evicted: PersistentSession | None = None
+        with self._lock:
+            if self._closed:
+                raise PoolFull("pool is shut down")
+            conv = self._conversations.get(key)
+            if conv is None:
+                if len(self._conversations) >= self.max_sessions:
+                    idle = [c for c in self._conversations.values() if not c.busy]
+                    if not idle:
+                        raise PoolFull("all sessions busy")
+                    oldest = min(idle, key=lambda c: c.last_used)
+                    self._conversations.pop(oldest.key)
+                    evicted = oldest.session
+                conv = Conversation(key, last_used=self._clock())
+                self._conversations[key] = conv
+            conv.busy = True
+        if evicted is not None:
+            self._on_event(event="evicted")
+            evicted.close()
+        conv.lock.acquire()
+        try:
+            yield conv
+        finally:
+            conv.last_used = self._clock()
+            conv.lock.release()
+            with self._lock:
+                conv.busy = False
+                drop = self._closed or self._conversations.get(key) is not conv
+                if self._closed:
+                    self._conversations.pop(key, None)
+            if drop and conv.session is not None:
+                conv.session.close()
+                conv.session = None
+
+    def open_session(self, conv: Conversation, spec: SessionSpec) -> str:
+        """Give *conv* a fresh session (spare if it matches, else a cold open). Returns the mode."""
+        if conv.session is not None:
+            conv.session.close()
+            conv.session = None
+        with self._lock:
+            spare = self._spare if self._spare is not None and self._spare_spec == spec else None
+            if spare is not None:
+                self._spare = None
+            self._spare_spec = spec
+        mode = "spare"
+        if spare is None or not spare.alive:
+            if spare is not None:
+                spare.close()
+            mode = "cold"
+            spare = self._factory(spec)
+        conv.session = spare
+        self._ensure_spare()
+        return mode
+
+    def discard(self, conv: Conversation) -> None:
+        """Close *conv*'s session (after a failure or a history mismatch)."""
+        if conv.session is not None:
+            conv.session.close()
+            conv.session = None
+
+    # -- spare / reaper -----------------------------------------------------------------------
+    def _ensure_spare(self) -> None:
+        with self._lock:
+            if (
+                not self.spare_enabled
+                or self._closed
+                or self._spare is not None
+                or self._spare_building
+                or self._spare_spec is None
+            ):
+                return
+            self._spare_building = True
+            spec = self._spare_spec
+        threading.Thread(
+            target=self._build_spare, args=(spec,), name="hmv-session-spare", daemon=True
+        ).start()
+
+    def _build_spare(self, spec: SessionSpec) -> None:
+        began = self._clock()
+        session: PersistentSession | None = None
+        try:
+            session = self._factory(spec)
+        except Exception as exc:
+            self._on_event(
+                event="spare_failed",
+                error=type(exc).__name__,
+                reason=getattr(exc, "gate_reason", None) or getattr(exc, "category", None),
+            )
+        finally:
+            with self._lock:
+                self._spare_building = False
+                keep = (
+                    session is not None
+                    and not self._closed
+                    and self._spare is None
+                    and self._spare_spec == spec
+                )
+                if keep:
+                    self._spare = session
+        if session is not None and not keep:
+            session.close()
+        elif session is not None:
+            self._on_event(event="spare_ready", setup_s=round(self._clock() - began, 2))
+
+    def _reap_loop(self) -> None:
+        while not self._stop.wait(self.reap_interval_s):
+            try:
+                self.reap()
+            except Exception:  # the reaper must survive anything a session throws
+                logger.exception("hmv session reaper pass failed")
+
+    def reap(self) -> None:
+        """One reaper pass (public for tests)."""
+        now = self._clock()
+        to_close: list[PersistentSession] = []
+        to_refresh: list[PersistentSession] = []
+        with self._lock:
+            for conv in list(self._conversations.values()):
+                if conv.busy:
+                    continue
+                dead = conv.session is not None and not conv.session.alive
+                if now - conv.last_used > self.idle_s or dead:
+                    self._conversations.pop(conv.key)
+                    if conv.session is not None:
+                        to_close.append(conv.session)
+                    self._on_event(event="reaped", reason="dead" if dead else "idle")
+                elif conv.session is not None and conv.session.gate_age > self.gate_refresh_s:
+                    to_refresh.append(conv.session)
+            spare = self._spare
+            if spare is not None and (not spare.alive or now - spare.opened_at > self.spare_max_age_s):
+                self._spare = None
+                to_close.append(spare)
+                self._on_event(event="spare_recycled")
+            elif spare is not None and spare.gate_age > self.gate_refresh_s:
+                to_refresh.append(spare)
+        for session in to_close:
+            session.close()
+        for session in to_refresh:
+            if not session.lock.acquire(blocking=False):
+                continue  # in use: its turn re-checks the gate anyway
+            try:
+                if not session.refresh_gate().allow:
+                    session.close()
+            except Exception:
+                session.close()
+            finally:
+                session.lock.release()
+        self._ensure_spare()

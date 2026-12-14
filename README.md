@@ -19,15 +19,13 @@ finished product.
 
 ## Quick start
 
-Requirements: Hermes Agent with profiles, Python 3.11+, `mistral-vibe` 3.2.1
-(`uv tool install mistral-vibe==3.2.1`), and your own Mistral account with a
-Vibe subscription. No API key is used: do not set `MISTRAL_API_KEY`.
+Requirements: Hermes Agent with profiles, Python 3.11+, `mistral-vibe` 3.2.3
+or 3.2.1 (`uv tool install mistral-vibe==3.2.3`), and your own Mistral account
+with a Vibe subscription. No API key is used: do not set `MISTRAL_API_KEY`.
 
 ```bash
-# 1. install the plugin into a Hermes profile
-mkdir -p "$HERMES_HOME/profiles/<profile>/plugins/model-providers"
-cp -r hermes_plugin/mistral_vibe_min \
-  "$HERMES_HOME/profiles/<profile>/plugins/model-providers/mistral-vibe-subscription/"
+# 1. install the plugin (with vibe_core vendored inside it) into a Hermes profile
+scripts/install-plugin.sh "$HERMES_HOME/profiles/<profile>"
 
 # 2. sign in once, with that profile's own Vibe home
 VIBE_HOME="$HERMES_HOME/profiles/<profile>/vibe-home" VIBE_TOKEN_STORE=file vibe --setup
@@ -43,9 +41,7 @@ see `scripts/install-vibe-shared.sh`.
 
 ## Roadmap
 
-- Lower per-turn latency: reuse a long-lived `vibe-acp` process and ACP
-  session instead of starting one per turn.
-- Stream tokens to Hermes and report token usage.
+- Stream tokens to Hermes (needs a Hermes core change for `acp://` providers).
 - Broaden the supported `mistral-vibe` versions after each one is verified.
 - Bridge more Hermes tools where it can be done safely.
 

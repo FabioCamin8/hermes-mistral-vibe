@@ -39,6 +39,11 @@ limit instead of becoming a metered bill — but note the locally read
 pay-as-you-go state is formally unverified (the client coerces "unknown"
 to `false`), so the console settings are the only real money control.
 
+With persistent sessions (`HMV_PERSIST=1`) the account is read when the
+session opens and the decision is re-checked before every prompt; a cached
+decision is never older than five minutes (a background pass refreshes idle
+sessions every four). A refusal closes the session before anything is sent.
+
 ## Honest identity, no spoofing
 
 The plugin identifies itself as `hermes-mistral-vibe` and uses the unmodified
@@ -66,13 +71,21 @@ process group, so teardown only ever kills our own child.
   ~390× tokens on one account). Those are subscription tokens, but they are
   your allowance.
 - **Session working directory.** On the fallback path (when `vibe_core` is
-  not importable), turns use Hermes' session cwd rather than a private empty
-  directory.
+  not importable, e.g. a plugin copied without the vendored `vibe_core/`),
+  turns use Hermes' session cwd rather than a private empty directory.
 - **Bridge subprocess state.** The tool bridge runs as a subprocess; its todo
   state is private to that subprocess and is not yet the live Hermes agent's
   todo state (memory writes land on disk and reload next turn).
 - **Concurrency is per-process (G13).** Two plugin processes sharing one
   account can still race; the limit is not a cross-process lock.
+- **Long-lived processes (persistent sessions).** With `HMV_PERSIST=1` each
+  open conversation keeps a signed-in `vibe-acp` process (about 250 MB) for
+  up to `HMV_PERSIST_IDLE_S` (default 600 s) of inactivity, plus one
+  pre-warmed spare; `HMV_PERSIST_MAX_SESSIONS` (default 2) caps them. A hard
+  kill of the Hermes process (SIGKILL) can leave them running until their
+  stdin closes. Vibe 3.2.3 harness tools that cannot be disabled
+  (`run_typescript`, `search_tool_functions`) stay visible to the model;
+  calls they make are still subject to the strict `pre_tool` hook.
 - **Credential shape is unproven.** For api-key sign-ins the stored value is
   the wire bearer; whether it is accepted off-harness is an open question for
   Mistral. File permissions and host hygiene are the controls you have today.

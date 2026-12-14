@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -124,7 +125,7 @@ _ALLOWED_ENV_EXACT = {
     "GIT_PYTHON_GIT_EXECUTABLE",
 }
 # Pinned agent versions (mirror of vibe_core.SUPPORTED_AGENT_VERSIONS).
-_SUPPORTED_AGENT_VERSIONS = {"3.2.1"}
+_SUPPORTED_AGENT_VERSIONS = {"3.2.1", "3.2.3"}
 _VERSION_RE = re.compile(r"(?<![0-9.])\d+\.\d+\.\d+(?![0-9A-Za-z.\-+])")
 _FINGERPRINT_RE = re.compile(r"[0-9a-f]{16}")
 
@@ -135,7 +136,7 @@ _FINGERPRINT_RE = re.compile(r"[0-9a-f]{16}")
 # can still fail open on cold/slow hosts, while setup/discover are unbounded.
 _PROBE_TIMEOUT_S = 30.0
 # Honest probe identity; mirror of vibe_core.CLIENT_INFO.
-_PROBE_CLIENT_INFO = {"name": "hermes-mistral-vibe", "version": "0.2.0"}
+_PROBE_CLIENT_INFO = {"name": "hermes-mistral-vibe", "version": "0.3.0"}
 
 
 def _hermes_home() -> Path:
@@ -186,6 +187,81 @@ def _profile_vibe_home() -> Path:
         if candidate.is_absolute():
             return candidate
     return home / "vibe-home"
+
+
+def _vibe_core_module(name: str) -> Any:
+    """``vibe_core.<name>``: the copy vendored next to this file first, else an installed one.
+
+    Hermes imports provider plugins as packages, so the vendored copy loads under this
+    plugin's own package name: each plugin version gets its own ``vibe_core`` (reload-safe),
+    and the gateway's interpreter needs nothing installed.
+    """
+    if __package__:
+        try:
+            return importlib.import_module(f"{__package__}.vibe_core.{name}")
+        except ModuleNotFoundError as exc:
+            if exc.name not in (f"{__package__}.vibe_core", f"{__package__}.vibe_core.{name}"):
+                raise
+    return importlib.import_module(f"vibe_core.{name}")
+
+
+def _profile_env_value(name: str) -> str | None:
+    """A ``NAME=value`` line from the served profile's ``.env`` (quotes and `` #`` comments stripped)."""
+    try:
+        lines = (_hermes_home() / ".env").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        key, sep, value = line.strip().partition("=")
+        if sep and key.strip() == name:
+            value = value.strip()
+            if value[:1] in ("'", '"') and len(value) >= 2 and value[-1] == value[0]:
+                return value[1:-1]
+            return value.split(" #", 1)[0].strip()
+    return None
+
+
+def _hermes_root() -> str:
+    """The hermes-agent checkout (parent of ``agent/``), from the imported module itself."""
+    source = getattr(_acp, "__file__", None)
+    return str(Path(source).resolve().parents[1]) if source else ""
+
+
+def _bridge_python() -> str:
+    """An interpreter that can import Hermes' tool modules, for the bridge subprocess.
+
+    A managed Hermes install runs a bare interpreter and puts an environment venv's
+    site-packages on ``sys.path``: ``sys.executable`` alone lacks Hermes' dependencies
+    there (measured: the bridge never started). Prefer that venv's python when its
+    version matches ours; ``HMV_BRIDGE_PYTHON`` in the profile .env overrides.
+    """
+    override = _profile_env_value("HMV_BRIDGE_PYTHON")
+    if override and Path(override).is_absolute():
+        return override
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    for entry in sys.path:
+        site = Path(entry)
+        if site.name != "site-packages" or site.parent.name != version:
+            continue
+        venv = site.parents[2]
+        candidate = venv / "bin" / "python"
+        if (venv / "pyvenv.cfg").is_file() and candidate.exists():
+            return str(candidate)
+    return sys.executable
+
+
+def _bridge_entry() -> dict[str, Any]:
+    """The hmv_bridge ``mcpServers`` entry (same for the per-turn and persistent paths)."""
+    return {
+        "name": "hmv_bridge",
+        "command": _bridge_python(),
+        "args": [str(Path(__file__).resolve().parent / "bridge_server.py")],
+        "env": [
+            {"name": "PATH", "value": os.environ.get("PATH", "")},
+            {"name": "HERMES_HOME", "value": str(_hermes_home())},
+            {"name": "PYTHONPATH", "value": _hermes_root()},
+        ],
+    }
 
 
 def _fingerprint_path(vibe_home: Path | None = None) -> Path:
@@ -636,6 +712,254 @@ def _parse_reset_at(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
+# --- Persistent sessions (opt-in: HMV_PERSIST=1 in the profile .env) ------------------------
+#
+# One vibe-acp process + one gated ACP session per Hermes conversation
+# (vibe_core.session_pool), keyed by Hermes' HERMES_SESSION_ID. The first
+# completion of a conversation sends Hermes' full rendered prompt; later ones
+# send only what Hermes appended since (user message, tool results). Anything
+# else -- edited/compressed history, a changed toolset, a dead process, an
+# auxiliary call -- gets a fresh session with the full prompt, or the per-turn
+# path. A pre-warmed spare makes a new conversation's first turn warm too.
+
+_PERSIST_GENERATION = time.time_ns()  # newer plugin versions win the shared pool registry
+_PERSIST_REGISTRY = sys.modules.setdefault("_hmv_persistent_pools", type(sys)("_hmv_persistent_pools"))
+_PERSIST_REGISTRY.__dict__.setdefault("lock", threading.Lock())
+_PERSIST_REGISTRY.__dict__.setdefault("pools", {})  # profile home -> (generation, SessionPool)
+_PERSIST_SETUP_TIMEOUT_S = 120.0
+
+
+def _persist_settings() -> dict[str, Any] | None:
+    """The profile's persistent-session settings, or None when the mode is off."""
+    if _profile_env_value("HMV_PERSIST") != "1":
+        return None
+
+    def number(name: str, default: float, low: float) -> float:
+        try:
+            return max(low, float(_profile_env_value(name) or default))
+        except ValueError:
+            return default
+
+    return {"max_sessions": int(number("HMV_PERSIST_MAX_SESSIONS", 2, 1)),
+            "idle_s": number("HMV_PERSIST_IDLE_S", 600, 30)}
+
+
+def _persist_log(home: Path | None = None, **fields: Any) -> None:
+    """Metadata-only JSON line in <profile>/logs/hmv-persist.log (never prompt or reply text).
+
+    Worker threads must pass *home*: Hermes' profile context does not follow new threads."""
+    try:
+        path = (home or _hermes_home()) / "logs" / "hmv-persist.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": round(time.time(), 3), **fields}, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
+def _persist_pool(settings: dict[str, Any]) -> Any:
+    """This profile's pool, owned by the newest loaded plugin version (None for older ones)."""
+    pool_mod = _vibe_core_module("session_pool")
+    home = _hermes_home()
+    key = str(home)
+    with _PERSIST_REGISTRY.lock:
+        current = _PERSIST_REGISTRY.pools.get(key)
+        if current is not None:
+            generation, pool = current
+            if generation == _PERSIST_GENERATION and not pool.closed:
+                return pool
+            if generation > _PERSIST_GENERATION:
+                return None  # a newer version owns it: this stale copy uses the per-turn path
+            pool.shutdown()  # retire the older version's processes (busy turns finish first)
+            _persist_log(event="pool_retired")
+        pool = pool_mod.SessionPool(max_sessions=settings["max_sessions"], idle_s=settings["idle_s"],
+                                    on_event=lambda **fields: _persist_log(home, **fields))
+        _PERSIST_REGISTRY.pools[key] = (_PERSIST_GENERATION, pool)
+    pool.start()
+    return pool
+
+
+def _persist_shutdown_owned() -> None:
+    with _PERSIST_REGISTRY.lock:
+        owned = [(k, p) for k, (g, p) in _PERSIST_REGISTRY.pools.items() if g == _PERSIST_GENERATION]
+        for key, _ in owned:
+            _PERSIST_REGISTRY.pools.pop(key, None)
+    for _, pool in owned:
+        pool.shutdown()
+
+
+atexit.register(_persist_shutdown_owned)
+
+
+def _session_command() -> tuple[str, ...]:
+    # Same resolution as the ACPClient command (env override HMV_VIBE_ACP, else vibe-acp).
+    return ((os.environ.get("HMV_VIBE_ACP") or "").strip() or "vibe-acp",)
+
+
+def _session_spec(model: str) -> Any:
+    pool_mod = _vibe_core_module("session_pool")
+    return pool_mod.SessionSpec(vibe_home=_profile_vibe_home(), model=model, agent="hermes", thinking="low",
+                                persona="", bridge_server=pool_mod.freeze_bridge(_bridge_entry()),
+                                command=_session_command(), timeout=_PERSIST_SETUP_TIMEOUT_S)
+
+
+def _in_auxiliary_call() -> bool:
+    """True inside Hermes' auxiliary ``call_llm`` (titles, summaries, vision...)."""
+    try:
+        aux = importlib.import_module("agent.auxiliary_client")
+        marker = getattr(aux, "_RELAY_AUX_CALL_CONTEXT", None)
+        return marker is not None and marker.get() is not None
+    except Exception:
+        return False
+
+
+def _conversation_id() -> str:
+    try:
+        from gateway.session_context import get_session_env
+
+        return get_session_env("HERMES_SESSION_ID", "") or ""
+    except Exception:
+        return ""
+
+
+def _message_digest(message: Any) -> str:
+    if not isinstance(message, dict):
+        return "-"
+    material = {
+        "role": message.get("role"),
+        "content": _acp._render_message_content(message.get("content")),
+        "tool_calls": message.get("tool_calls"),
+        "tool_call_id": message.get("tool_call_id"),
+        "name": message.get("name"),
+    }
+    return hashlib.sha256(json.dumps(material, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def _tools_digest(tools: Any, tool_choice: Any) -> str:
+    material = json.dumps([tools, tool_choice], sort_keys=True, default=str)
+    return hashlib.sha256(material.encode()).hexdigest()[:16]
+
+
+def _render_delta(messages: list[Any]) -> str:
+    """Hermes' transcript rendering for the appended messages only (assistant turns are Vibe's own)."""
+    labels = getattr(_acp, "_ROLE_LABELS", {})
+    parts = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get("role") or "unknown").strip().lower()
+        if role == "assistant":
+            continue
+        body = _acp._render_message_content(message.get("content"))
+        if body:
+            parts.append(f"{labels.get(role, 'Context')}:\n{body}")  # always labelled: never a leading "/"
+    return "\n\n".join(parts)
+
+
+def _completion_from_reply(text: str, usage: dict[str, Any], model: str) -> Any:
+    from types import SimpleNamespace
+
+    def count(*names: str) -> int:
+        value = next((usage.get(n) for n in names if isinstance(usage.get(n), (int, float))), 0)
+        return int(value)
+
+    tool_calls, cleaned = _acp._extract_tool_calls_from_text(text)
+    message = SimpleNamespace(content=cleaned, tool_calls=tool_calls, reasoning=None, reasoning_content=None,
+                              reasoning_details=None)
+    prompt_tokens = count("inputTokens", "input_tokens")
+    completion_tokens = count("outputTokens", "output_tokens")
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=message, finish_reason="tool_calls" if tool_calls else "stop")],
+        usage=SimpleNamespace(
+            prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+            total_tokens=count("totalTokens", "total_tokens") or prompt_tokens + completion_tokens,
+            prompt_tokens_details=SimpleNamespace(
+                cached_tokens=count("cachedReadTokens", "cached_read_tokens"))),
+        model=model,
+    )
+
+
+def _probe_bridge(entry: dict[str, Any], timeout: float = 60.0) -> list[str] | str:
+    """Start the bridge like Vibe would (MCP initialize + tools/list, non-billable).
+
+    Returns the tool names, or an error string."""
+    payload = "".join(json.dumps(m) + "\n" for m in (
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": _PROBE_CLIENT_INFO}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+    env = {e["name"]: e["value"] for e in entry.get("env", [])}
+    try:
+        done = subprocess.run([entry["command"], *entry.get("args", [])], input=payload, capture_output=True,
+                              text=True, timeout=timeout, env=env, start_new_session=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return type(exc).__name__
+    for line in done.stdout.splitlines():
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if message.get("id") == 2:
+            tools = (message.get("result") or {}).get("tools") or []
+            return sorted(str(t.get("name")) for t in tools if isinstance(t, dict))
+    return f"no tools/list reply (exit {done.returncode})"
+
+
+def _in_gateway_process() -> bool:
+    forced = (os.environ.get("HMV_PERSIST_PREWARM") or "").strip()
+    if forced in ("0", "1"):
+        return forced == "1"
+    return sys.argv[1:3] == ["gateway", "run"]
+
+
+def _persist_prewarm_at_load() -> None:
+    """Gateway only: build the spare and check the bridge as soon as the plugin loads."""
+    try:
+        if not _in_gateway_process():
+            return
+        settings = _persist_settings()
+        model = _profile_env_value("HMV_PERSIST_MODEL") or _configured_model()
+        if settings is None or not model:
+            return
+        pool = _persist_pool(settings)
+        if pool is None:
+            return
+        spec = _session_spec(model)
+        home, entry = _hermes_home(), _bridge_entry()  # resolved here: the thread has no profile context
+    except Exception as exc:  # prewarm is an optimisation; never break plugin loading
+        _persist_log(event="prewarm_skipped", error=type(exc).__name__)
+        return
+
+    def work() -> None:
+        tools = _probe_bridge(entry)
+        if isinstance(tools, str) or not set(_BRIDGE_TOOLS) <= set(tools):
+            detail = tools if isinstance(tools, str) else "missing tools"
+            _persist_log(home, event="bridge_probe_failed", detail=detail)
+        else:
+            _persist_log(home, event="bridge_probe_ok", tools=len(tools))
+        pool.prewarm(spec)
+
+    threading.Thread(target=work, name="hmv-persist-prewarm", daemon=True).start()
+
+
+_BRIDGE_TOOLS = ("memory", "todo_list", "skill_view", "skills_list")
+
+
+def _configured_model() -> str | None:
+    """The profile's default model when this provider is its configured one."""
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        model = (load_config_readonly() or {}).get("model") or {}
+    except Exception:
+        return None
+    if not isinstance(model, dict) or model.get("provider") != "mistral-vibe":
+        return None
+    return model["default"] if isinstance(model.get("default"), str) else None
+    return None
+
+
 class VibeACPClient(ACPClient):
     label = "Mistral Vibe"
     default_command = "vibe-acp"
@@ -650,6 +974,97 @@ class VibeACPClient(ACPClient):
     # G13: concurrent turns across all client instances in this process.
     _in_flight_lock = threading.Lock()
     _in_flight = 0
+
+    def _create_chat_completion(self, **kwargs: Any) -> Any:
+        completion = self._persistent_completion(**kwargs)
+        return completion if completion is not None else super()._create_chat_completion(**kwargs)
+
+    def _persistent_completion(
+        self, *, model: str | None = None, messages: list[dict[str, Any]] | None = None, timeout: Any = None,
+        tools: list[dict[str, Any]] | None = None, tool_choice: Any = None, stream: bool = False, **_: Any,
+    ) -> Any:
+        """One completion on the conversation's persistent session; None = use the per-turn path."""
+        model = str(model or "").strip()
+        settings = _persist_settings()
+        if settings is None or not model or model == self.placeholder_model or _in_auxiliary_call():
+            return None
+        conversation_id = _conversation_id()
+        if not conversation_id:
+            return None
+        pool = _persist_pool(settings)
+        if pool is None:
+            return None
+        pool_mod = _vibe_core_module("session_pool")
+        spec = _session_spec(model)
+        messages = [m for m in (messages or []) if isinstance(m, dict)]
+        try:
+            with pool.conversation(f"{model}|{conversation_id}") as conv:
+                reply = self._persistent_turn(pool, conv, spec, model, messages, tools, tool_choice, timeout)
+        except pool_mod.PoolFull:
+            _persist_log(event="pool_full")
+            return None
+        completion = _completion_from_reply(reply.text, reply.usage, model)
+        return _acp._completion_to_stream_chunks(completion) if stream else completion
+
+    def _persistent_turn(self, pool: Any, conv: Any, spec: Any, model: str, messages: list[dict[str, Any]],
+                         tools: Any, tool_choice: Any, timeout: Any) -> Any:
+        began = time.monotonic()
+        digests = [_message_digest(m) for m in messages]
+        tools_digest = _tools_digest(tools, tool_choice)
+        state, reason, text = conv.state, None, ""
+        previous = state.get("digests") or []
+        if conv.session is None:
+            reason = "new"
+        elif not conv.session.alive:
+            reason = "dead"
+        elif state.get("spec") != spec or state.get("tools") != tools_digest:
+            reason = "config"
+        elif (len(messages) <= len(previous) or digests[: len(previous)] != previous
+              or messages[len(previous)].get("role") != "assistant"):
+            reason = "history"  # edited, retried or compressed history: Vibe's copy no longer matches
+        else:
+            text = _render_delta(messages[len(previous) + 1 :])
+            reason = None if text else "empty_delta"
+        try:
+            if reason is None:
+                mode = "reuse"
+            else:
+                state.clear()
+                mode = pool.open_session(conv, spec)
+                text = _acp._format_messages_as_prompt(
+                    messages, model=model, tools=tools, tool_choice=tool_choice)
+            session = conv.session
+            ready = time.monotonic()
+            self._persist_inflight = session
+            try:
+                with session.lock:
+                    reply = session.prompt(text, timeout=_acp._effective_timeout(timeout))
+            finally:
+                self._persist_inflight = None
+        except BaseException as exc:
+            pool.discard(conv)  # never reuse a session whose open or turn failed
+            _persist_log(event="completion_failed", error=type(exc).__name__,
+                         reason=getattr(exc, "gate_reason", None) or getattr(exc, "category", None))
+            raise
+        state.update(spec=spec, tools=tools_digest, digests=digests)
+        self.last_gate_allow = reply.gate.allow
+        self.last_gate_reason = reply.gate.reason
+        self.last_gate_payg_state = reply.gate.payg_state
+        _persist_log(event="completion", mode=mode, reason=reason, n_msgs=len(messages),
+                     prompt_chars=len(text), setup_s=round(ready - began, 2),
+                     prompt_s=round(reply.prompt_s, 2),
+                     ttft_s=None if reply.ttft_s is None else round(reply.ttft_s, 2),
+                     tokens={k: v for k, v in reply.usage.items() if isinstance(v, (int, float))},
+                     **pool.stats())
+        return reply
+
+    def close(self) -> None:
+        # Hermes closes the client to interrupt a turn: stop a persistent prompt in flight
+        # (its session is then discarded). Idle pooled sessions are not this client's.
+        session = getattr(self, "_persist_inflight", None)
+        if session is not None:
+            session.close()
+        super().close()
 
     @staticmethod
     def _terminate_process(proc: subprocess.Popen[str]) -> None:
@@ -684,21 +1099,7 @@ class VibeACPClient(ACPClient):
         already rendered; the generated agent profile contributes the
         bridge-only rules and disabled builtins.
         """
-        plugin_dir = Path(__file__).resolve().parent
-        try:
-            hermes_root = str(Path(sys.executable).resolve().parents[2])
-        except Exception:
-            hermes_root = ""
-        bridge_entry = {
-            "name": "hmv_bridge",
-            "command": sys.executable,
-            "args": [str(plugin_dir / "bridge_server.py")],
-            "env": [
-                {"name": "PATH", "value": os.environ.get("PATH", "")},
-                {"name": "HERMES_HOME", "value": str(_hermes_home())},
-                {"name": "PYTHONPATH", "value": hermes_root},
-            ],
-        }
+        bridge_entry = _bridge_entry()
         client = turn_client_cls(
             vibe_home=_profile_vibe_home(),
             model=requested_model,
@@ -791,7 +1192,7 @@ class VibeACPClient(ACPClient):
         # Hermes process (plugin copied alone without the package), fall
         # back to the Hermes ACPClient session path below.
         try:
-            from vibe_core.client import TurnClient as _TurnClient
+            _TurnClient = _vibe_core_module("client").TurnClient
         except Exception:
             _TurnClient = None  # type: ignore[assignment]
         if _TurnClient is not None:
@@ -1080,3 +1481,5 @@ register_provider(
         fallback_models=("deepseek-v4-1-flash-1017",),
     )
 )
+
+_persist_prewarm_at_load()
