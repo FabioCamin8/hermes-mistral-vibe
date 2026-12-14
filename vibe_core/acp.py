@@ -62,6 +62,8 @@ class AcpClient:
         self.permission_hook = permission_hook
         self.notifications: list[dict[str, Any]] = []
         self.notification_times: list[float] = []
+        # Called with each notification as it arrives (streaming display); errors are ignored.
+        self.on_notification: Callable[[dict[str, Any]], None] | None = None
         self.permission_requests = 0
         self.server_requests: list[dict[str, Any]] = []
         self.proc: subprocess.Popen[str] | None = None
@@ -170,6 +172,12 @@ class AcpClient:
             if isinstance(server_method, str):
                 self.notifications.append(message)
                 self.notification_times.append(time.monotonic())
+                hook = self.on_notification
+                if hook is not None:
+                    try:
+                        hook(message)
+                    except Exception:  # a display consumer must never break the turn
+                        pass
                 continue
             if message.get("id") != request_id:
                 continue

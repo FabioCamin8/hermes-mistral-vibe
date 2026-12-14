@@ -288,9 +288,12 @@ class PersistentSession:
         return self.decision
 
     def prompt(
-        self, text: str, *, timeout: float | None = None, busy_timeout_s: float = 30.0
+        self, text: str, *, timeout: float | None = None, busy_timeout_s: float = 30.0,
+        on_update: Callable[[dict[str, Any]], None] | None = None,
     ) -> SessionReply:
         """One billable ``session/prompt`` with only *text*. Caller holds ``lock``.
+
+        *on_update* sees each ACP notification of this turn as it arrives (streaming).
 
         Any failure after the prompt was sent leaves the session unusable (``closed``):
         the caller discards it, never retries on it.
@@ -306,14 +309,17 @@ class PersistentSession:
         try:
             start = len(client.notifications)
             began = self._clock()
+            client.on_notification = on_update
             try:
                 result = self.transport.prompt(self.session_id, text, timeout=timeout or self.spec.timeout)
             except BaseException as exc:
+                client.on_notification = None
                 self.close()
                 if isinstance(exc, (AcpError, OSError, RuntimeError)):
                     category = classify_failure(str(exc))
                     raise TurnError(f"transport failure ({category})", category=category) from exc
                 raise
+            client.on_notification = None
             ended = self._clock()
             updates = client.notifications[start:]
             times = client.notification_times[start:]

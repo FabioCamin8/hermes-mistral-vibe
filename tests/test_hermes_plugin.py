@@ -628,6 +628,7 @@ class _FakeSession:
         self.fail = False
         self.block: threading.Event | None = None
         self.cancels = 0
+        self.script: list[tuple[str, str]] = []
         self.opened_at = time.monotonic()
         self.gate_age = 0.0
 
@@ -635,17 +636,23 @@ class _FakeSession:
     def alive(self) -> bool:
         return not self.closed
 
-    def prompt(self, text: str, *, timeout: Any = None) -> Any:
+    def prompt(self, text: str, *, timeout: Any = None, on_update: Any = None) -> Any:
         if self.fail:
             self.closed = True
             raise RuntimeError("transport failure (crash)")
         self.prompts.append(text)
+        reply = self.script or [("agent_message_chunk", f"reply {len(self.prompts)}")]
+        for kind, piece in reply:
+            if on_update is not None:
+                on_update({"method": "session/update", "params": {"update": {
+                    "sessionUpdate": kind, "content": {"type": "text", "text": piece}}}})
         stop = "end_turn"
         if self.block is not None:  # a long turn: ends when cancel() arrives
             self.block.wait(5)
             stop = "cancelled" if self.cancels else "end_turn"
         gate = SimpleNamespace(allow=True, reason="ok", payg_state="unverified")
-        return SimpleNamespace(text=f"reply {len(self.prompts)}", gate=gate, prompt_s=0.1, ttft_s=0.05,
+        text = "".join(piece for kind, piece in reply if kind == "agent_message_chunk")
+        return SimpleNamespace(text=text, gate=gate, prompt_s=0.1, ttft_s=0.05,
                                usage={"inputTokens": 100, "outputTokens": 3, "cachedReadTokens": 90},
                                stop_reason=stop)
 
@@ -708,8 +715,9 @@ def test_persist_sends_full_prompt_once_then_only_the_delta(persist: Any) -> Non
     client._create_chat_completion(model=_MODEL, messages=history)
     history += [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]},
                 {"role": "tool", "content": "result", "tool_call_id": "c1"}]
-    chunks = client._create_chat_completion(model=_MODEL, messages=history, stream=True)
-    assert chunks[0] == "chunk"
+    chunks = list(client._create_chat_completion(model=_MODEL, messages=history, stream=True))
+    assert chunks[0].choices[0].delta.content == "reply 3" and chunks[1] == "chunk"
+    assert chunks[2].choices[0].message.content == ""  # already streamed, not repeated at the end
     session = _session_of(pools)
     assert session.prompts == ["FULL:sys|hi", "User:\nagain", "Tool:\nresult"]
     assert _FakeSession.opened == 1 and client.last_gate_allow is True
@@ -780,6 +788,40 @@ def test_persist_cancel_before_the_prompt_sends_nothing(persist: Any) -> None:
     with pytest.raises(InterruptedError):
         client._create_chat_completion(model=_MODEL, messages=_turns(("user", "hi")))
     assert _FakeSession.opened == 1 and _session_of(pools) is None
+
+
+def test_stream_yields_deltas_as_vibe_sends_them_and_hides_tool_call_text(persist: Any) -> None:
+    module, client, pools, _ = persist
+    client._create_chat_completion(model=_MODEL, messages=_turns(("user", "hi")))
+    session = _session_of(pools)
+    session.script = [("agent_thought_chunk", "thinking"), ("agent_message_chunk", "Let me look. <too"),
+                      ("agent_message_chunk", "l_call>{\"name\": \"memory\"}</tool_call>"),
+                      ("agent_message_chunk", " trailing")]
+    history = _turns(("user", "hi"), ("assistant", "reply 1"), ("user", "look"))
+    chunks = list(client._create_chat_completion(model=_MODEL, messages=history, stream=True))
+    deltas = [c.choices[0].delta for c in chunks[:-2]]
+    assert [(d.reasoning_content, d.content) for d in deltas] == [("thinking", None), (None, "Let me look. ")]
+    assert all("tool_call" not in (d.content or "") for d in deltas)
+
+
+def test_marker_prefix_len_holds_back_only_a_possible_tag_start(plugin: Any) -> None:
+    module, _, _ = plugin
+    assert module._marker_prefix_len("abc <tool_") == len("<tool_")
+    assert module._marker_prefix_len("a < b") == 0 and module._marker_prefix_len("x<") == 1
+    assert module._marker_prefix_len("") == 0
+
+
+def test_stream_closed_early_cancels_the_turn(persist: Any) -> None:
+    module, client, pools, _ = persist
+    client._create_chat_completion(model=_MODEL, messages=_turns(("user", "hi")))
+    session = _session_of(pools)
+    session.block = threading.Event()
+    session.script = [("agent_message_chunk", "first words")]
+    history = _turns(("user", "hi"), ("assistant", "reply 1"), ("user", "long"))
+    stream = client._create_chat_completion(model=_MODEL, messages=history, stream=True)
+    assert next(stream).choices[0].delta.content == "first words"
+    stream.close()
+    assert session.cancels == 1 and not session.closed
 
 
 def test_persist_off_or_no_session_id_use_a_one_shot_session(persist: Any, monkeypatch: Any) -> None:

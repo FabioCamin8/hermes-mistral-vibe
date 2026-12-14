@@ -378,3 +378,17 @@ def test_cancel_ends_the_running_prompt_and_the_session_stays_usable(make_spec, 
         session.close()
     assert session.cancel() is False
     assert "session/cancel" in _methods(tmp_path)
+
+
+def test_on_update_sees_each_notification_of_the_turn(make_spec):
+    session = PersistentSession(make_spec())
+    seen = []
+    try:
+        with session.lock:
+            reply = session.prompt("User:\nhi", on_update=seen.append)
+            session.prompt("User:\nagain")  # the hook is per turn
+    finally:
+        session.close()
+    kinds = [((n.get("params") or {}).get("update") or {}).get("sessionUpdate") for n in seen]
+    assert kinds == ["agent_message_chunk"] and reply.text == "OK"
+    assert session.transport.client.on_notification is None

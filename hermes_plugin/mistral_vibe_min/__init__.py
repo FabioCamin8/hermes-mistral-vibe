@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import contextvars
 import hashlib
 import importlib
 import json
@@ -838,6 +839,24 @@ def _completion_from_reply(text: str, usage: dict[str, Any], model: str) -> Any:
     )
 
 
+_TOOL_CALL_OPEN = "<tool_call>"
+
+
+def _marker_prefix_len(text: str) -> int:
+    """Length of the longest end of *text* that could start a ``<tool_call>`` tag."""
+    for size in range(min(len(text), len(_TOOL_CALL_OPEN) - 1), 0, -1):
+        if _TOOL_CALL_OPEN.startswith(text[-size:]):
+            return size
+    return 0
+
+
+def _delta_chunk(model: str, *, content: str | None = None, reasoning: str | None = None) -> Any:
+    delta = SimpleNamespace(role="assistant", content=content, tool_calls=None, reasoning_content=reasoning,
+                            reasoning=reasoning)
+    return SimpleNamespace(choices=[SimpleNamespace(index=0, delta=delta, finish_reason=None)], model=model,
+                           usage=None)
+
+
 def _probe_bridge(entry: dict[str, Any], timeout: float = 60.0) -> list[str] | str:
     """Start the bridge like Vibe would (MCP initialize + tools/list, non-billable).
 
@@ -950,6 +969,7 @@ class VibeClient:
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create_chat_completion))
         self.is_closed = False
         self._persist_inflight: Any = None
+        self._on_update: Any = None  # set while a streamed turn runs
 
     def _create_chat_completion(
         self, *, model: str | None = None, messages: list[dict[str, Any]] | None = None, timeout: Any = None,
@@ -960,11 +980,80 @@ class VibeClient:
             raise RuntimeError(f"{self.label} requires an explicit model.")
         messages = [m for m in (messages or []) if isinstance(m, dict)]
         spec = _session_spec(model)
+        if stream:
+            return self._stream(spec, model, messages, tools, tool_choice, timeout)
+        reply = self._turn(spec, model, messages, tools, tool_choice, timeout)
+        return _completion_from_reply(reply.text, reply.usage, model)
+
+    def _turn(self, spec: Any, model: str, messages: list[dict[str, Any]], tools: Any, tool_choice: Any,
+              timeout: Any) -> Any:
         reply = self._pooled_turn(spec, model, messages, tools, tool_choice, timeout)
         if reply is None:
             reply = self._one_shot_turn(spec, model, messages, tools, tool_choice, timeout)
-        completion = _completion_from_reply(reply.text, reply.usage, model)
-        return completion_to_stream_chunks(completion) if stream else completion
+        return reply
+
+    def _stream(self, spec: Any, model: str, messages: list[dict[str, Any]], tools: Any, tool_choice: Any,
+                timeout: Any) -> Any:
+        """OpenAI stream chunks as Vibe sends them: text and reasoning deltas, then tool calls,
+        finish reason and usage. Text from a ``<tool_call>`` block on is held back (it becomes
+        tool calls at the end). Closing the stream early cancels the turn."""
+        events: queue.Queue[tuple[str, str] | None] = queue.Queue()
+        outcome: dict[str, Any] = {}
+
+        def on_update(notification: dict[str, Any]) -> None:
+            update = (notification.get("params") or {}).get("update") or {}
+            kind = update.get("sessionUpdate")
+            content = update.get("content")
+            text = content.get("text") if isinstance(content, dict) else None
+            if kind in ("agent_message_chunk", "agent_thought_chunk") and isinstance(text, str) and text:
+                events.put((kind, text))
+
+        def run() -> None:
+            self._on_update = on_update
+            try:
+                outcome["reply"] = self._turn(spec, model, messages, tools, tool_choice, timeout)
+            except BaseException as exc:  # re-raised in the consumer's thread
+                outcome["error"] = exc
+            finally:
+                self._on_update = None
+                events.put(None)
+
+        context = contextvars.copy_context()  # the turn needs Hermes' profile and session context
+        worker = threading.Thread(target=context.run, args=(run,), name="hmv-stream", daemon=True)
+        worker.start()
+        shown, held, hidden = "", "", False
+        try:
+            while (item := events.get()) is not None:
+                kind, text = item
+                if kind == "agent_thought_chunk":
+                    yield _delta_chunk(model, reasoning=text)
+                    continue
+                if hidden:
+                    continue
+                held += text
+                cut = held.find(_TOOL_CALL_OPEN)
+                if cut >= 0:
+                    out, held, hidden = held[:cut], "", True
+                else:
+                    keep = _marker_prefix_len(held)
+                    out, held = held[: len(held) - keep], held[len(held) - keep:]
+                if out:
+                    shown += out
+                    yield _delta_chunk(model, content=out)
+        finally:
+            if worker.is_alive():  # the consumer stopped early: stop the turn as well
+                self.cancel()
+                worker.join(30)
+        if "error" in outcome:
+            raise outcome["error"]
+        completion = _completion_from_reply(outcome["reply"].text, outcome["reply"].usage, model)
+        message = completion.choices[0].message
+        # The parser strips and joins what surrounds the tool calls: send only what was not shown.
+        # shortcut: a bare-JSON tool call (no <tool_call> tag, Hermes' fallback parse) has already been
+        # streamed as text; upgrade if Vibe is seen emitting untagged calls.
+        rest, done = message.content or "", shown.strip()
+        message.content = rest[len(done):].strip() if rest.startswith(done) else ""
+        yield from completion_to_stream_chunks(completion)
 
     def _pooled_turn(self, spec: Any, model: str, messages: list[dict[str, Any]], tools: Any,
                      tool_choice: Any, timeout: Any) -> Any:
@@ -1081,7 +1170,7 @@ class VibeClient:
             with session.lock:
                 if self._cancel_event().is_set():
                     raise InterruptedError("cancelled before the prompt was sent")
-                return session.prompt(text, timeout=_effective_timeout(timeout))
+                return session.prompt(text, timeout=_effective_timeout(timeout), on_update=self._on_update)
         finally:
             self._persist_inflight = None
 
