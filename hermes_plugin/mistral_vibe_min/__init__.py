@@ -136,7 +136,7 @@ _FINGERPRINT_RE = re.compile(r"[0-9a-f]{16}")
 # can still fail open on cold/slow hosts, while setup/discover are unbounded.
 _PROBE_TIMEOUT_S = 30.0
 # Honest probe identity; mirror of vibe_core.CLIENT_INFO.
-_PROBE_CLIENT_INFO = {"name": "hermes-mistral-vibe", "version": "0.4.0"}
+_PROBE_CLIENT_INFO = {"name": "hermes-mistral-vibe", "version": "0.5.0"}
 
 
 def _hermes_home() -> Path:
@@ -153,40 +153,16 @@ def _hermes_home() -> Path:
 def _profile_vibe_home() -> Path:
     """The one private VIBE_HOME for this Hermes profile (all paths share it).
 
-    An absolute `HMV_VIBE_HOME` overrides. Precedence: the SERVED profile's
-    `.env` first, then the process env, then `<hermes profile home>/vibe-home`.
-    The file must come first: a gateway launched under profile A carries A's
-    variables in its process env, and a turn routed to profile B must never
-    inherit A's home (the CLI also sanitizes its environ -- measured on a test host).
-    Never ambient `~/.vibe` unless an override points there.
+    An absolute ``vibe_home`` setting (else ``HMV_VIBE_HOME``) overrides
+    ``<hermes profile home>/vibe-home``. Set it per profile: a gateway serving several
+    profiles shares one process environment. Never ambient ``~/.vibe`` unless set there.
     """
-    home = _hermes_home()
-    override = ""
-    try:
-        env_file = home / ".env"
-        if env_file.is_file():
-            for line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                stripped = line.strip()
-                if not stripped.startswith("HMV_VIBE_HOME"):
-                    continue
-                key, sep, value = stripped.partition("=")
-                if sep and key.strip() == "HMV_VIBE_HOME":
-                    value = value.strip()
-                    if value[:1] in ("'", '"') and len(value) >= 2 and value[-1] == value[0]:
-                        value = value[1:-1]
-                    else:
-                        value = value.split(" #", 1)[0].strip()
-                    override = value
-                    break
-    except OSError:
-        pass
-    if not override:
-        override = os.environ.get("HMV_VIBE_HOME", "").strip()
+    override = _setting("vibe_home")
     if override:
         candidate = Path(override).expanduser()
         if candidate.is_absolute():
             return candidate
-    return home / "vibe-home"
+    return _hermes_home() / "vibe-home"
 
 
 def _vibe_core_module(name: str) -> Any:
@@ -205,20 +181,41 @@ def _vibe_core_module(name: str) -> Any:
     return importlib.import_module(f"vibe_core.{name}")
 
 
-def _profile_env_value(name: str) -> str | None:
-    """A ``NAME=value`` line from the served profile's ``.env`` (quotes and `` #`` comments stripped)."""
+PLUGIN_ID = "mistral-vibe-acp"
+PROVIDER_NAME = PLUGIN_ID  # model.provider in config.yaml
+# Setting -> process env fallback. Settings live in the served profile's config.yaml under
+# plugins.entries.mistral-vibe-acp.settings (declared in plugin.yaml's config_schema).
+_SETTING_ENV = {
+    "persist": "HMV_PERSIST",
+    "persist_max_sessions": "HMV_PERSIST_MAX_SESSIONS",
+    "persist_idle_s": "HMV_PERSIST_IDLE_S",
+    "persist_model": "HMV_PERSIST_MODEL",
+    "vibe_home": "HMV_VIBE_HOME",
+    "bridge_python": "HMV_BRIDGE_PYTHON",
+}
+
+
+def _plugin_settings() -> Mapping[str, Any]:
+    """``plugins.entries.mistral-vibe-acp.settings`` of the served profile (read-only)."""
     try:
-        lines = (_hermes_home() / ".env").read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return None
-    for line in lines:
-        key, sep, value = line.strip().partition("=")
-        if sep and key.strip() == name:
-            value = value.strip()
-            if value[:1] in ("'", '"') and len(value) >= 2 and value[-1] == value[0]:
-                return value[1:-1]
-            return value.split(" #", 1)[0].strip()
-    return None
+        from hermes_cli.config import load_config_readonly
+
+        node: Any = load_config_readonly() or {}
+        for key in ("plugins", "entries", PLUGIN_ID, "settings"):
+            node = node.get(key) if isinstance(node, Mapping) else None
+        return node if isinstance(node, Mapping) else {}
+    except Exception:
+        return {}
+
+
+def _setting(key: str) -> str | None:
+    """One setting as text: the profile's plugin settings first, then the process env."""
+    value = _plugin_settings().get(key)
+    if value is None or value == "":
+        value = os.environ.get(_SETTING_ENV[key], "").strip() or None
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    return None if value is None else str(value).strip()
 
 
 def _hermes_root() -> str:
@@ -233,9 +230,9 @@ def _bridge_python() -> str:
     A managed Hermes install runs a bare interpreter and puts an environment venv's
     site-packages on ``sys.path``: ``sys.executable`` alone lacks Hermes' dependencies
     there (measured: the bridge never started). Prefer that venv's python when its
-    version matches ours; ``HMV_BRIDGE_PYTHON`` in the profile .env overrides.
+    version matches ours; an absolute ``bridge_python`` setting overrides.
     """
-    override = _profile_env_value("HMV_BRIDGE_PYTHON")
+    override = _setting("bridge_python")
     if override and Path(override).is_absolute():
         return override
     version = f"python{sys.version_info.major}.{sys.version_info.minor}"
@@ -723,7 +720,7 @@ def _parse_reset_at(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
-# --- Persistent sessions (opt-in: HMV_PERSIST=1 in the profile .env) ------------------------
+# --- Persistent sessions (opt-in: setting persist: true) ------------------------
 #
 # One vibe-acp process + one gated ACP session per Hermes conversation
 # (vibe_core.session_pool), keyed by Hermes' HERMES_SESSION_ID. The first
@@ -743,17 +740,17 @@ _PERSIST_SETUP_TIMEOUT_S = 120.0
 
 def _persist_settings() -> dict[str, Any] | None:
     """The profile's persistent-session settings, or None when the mode is off."""
-    if _profile_env_value("HMV_PERSIST") != "1":
+    if (_setting("persist") or "").lower() not in ("1", "true", "yes", "on"):
         return None
 
     def number(name: str, default: float, low: float) -> float:
         try:
-            return max(low, float(_profile_env_value(name) or default))
+            return max(low, float(_setting(name) or default))
         except ValueError:
             return default
 
-    return {"max_sessions": int(number("HMV_PERSIST_MAX_SESSIONS", 3, 1)),
-            "idle_s": number("HMV_PERSIST_IDLE_S", 600, 30)}
+    return {"max_sessions": int(number("persist_max_sessions", 3, 1)),
+            "idle_s": number("persist_idle_s", 600, 30)}
 
 
 def _persist_log(home: Path | None = None, **fields: Any) -> None:
@@ -948,7 +945,7 @@ def _persist_prewarm_at_load() -> None:
         if not _in_gateway_process():
             return
         settings = _persist_settings()
-        model = _profile_env_value("HMV_PERSIST_MODEL") or _configured_model()
+        model = _setting("persist_model") or _configured_model()
         if settings is None or not model:
             return
         pool = _persist_pool(settings)
@@ -988,7 +985,7 @@ def _configured_model() -> str | None:
         model = (load_config_readonly() or {}).get("model") or {}
     except Exception:
         return None
-    if not isinstance(model, dict) or model.get("provider") != "mistral-vibe":
+    if not isinstance(model, dict) or model.get("provider") != PROVIDER_NAME:
         return None
     return model["default"] if isinstance(model.get("default"), str) else None
     return None
@@ -1216,7 +1213,7 @@ class VibeACPClient(ACPClient):
         """
         # Resolve the profile home ONCE per client: spawn env and the
         # fingerprint binding must refer to the same home for this turn
-        # even if the profile .env changes mid-turn.
+        # even if the profile's settings change mid-turn.
         resolved_home = getattr(self, "_resolved_vibe_home", None)
         if resolved_home is None:
             resolved_home = _profile_vibe_home()
@@ -1495,7 +1492,7 @@ class VibeProviderProfile(ProviderProfile):
         del base_url, api_key
         from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
 
-        provider = str(getattr(self, "name", "") or "mistral-vibe")
+        provider = str(getattr(self, "name", "") or PROVIDER_NAME)
         try:
             stored_fp = _load_stored_fingerprint(_fingerprint_path())
             stored_unreadable = False
@@ -1594,8 +1591,8 @@ class VibeProviderProfile(ProviderProfile):
 
 register_provider(
     VibeProviderProfile(
-        name="mistral-vibe",
-        display_name="Mistral Vibe (ACP)",
+        name=PROVIDER_NAME,
+        display_name="Mistral Vibe ACP",
         auth_type="external_process",
         process_command="vibe-acp",
         process_command_env_vars=("HMV_VIBE_ACP",),

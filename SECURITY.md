@@ -8,7 +8,7 @@ protects the account, what does not, and how to report a problem.
 
 After sign-in, Vibe stores your credential inside a private, per-Hermes-profile
 home (by default `<profile home>/vibe-home`, overridable with an absolute
-`HMV_VIBE_HOME`), using the file token store (`VIBE_TOKEN_STORE=file`, file
+`vibe_home` plugin setting), using the file token store (`VIBE_TOKEN_STORE=file`, file
 mode `0600`).
 
 - Anyone who can read that file has your credential. A `0600` file protects it
@@ -39,7 +39,7 @@ limit instead of becoming a metered bill — but note the locally read
 pay-as-you-go state is formally unverified (the client coerces "unknown"
 to `false`), so the console settings are the only real money control.
 
-With persistent sessions (`HMV_PERSIST=1`) the account is read when the
+With persistent sessions (`persist: true`) the account is read when the
 session opens and the decision is re-checked before every prompt; a cached
 decision is never older than five minutes (a background pass refreshes idle
 sessions every four). A refusal closes the session before anything is sent.
@@ -80,10 +80,10 @@ process group, so teardown only ever kills our own child.
   todo state (memory writes land on disk and reload next turn).
 - **Concurrency is per-process (G13).** Two plugin processes sharing one
   account can still race; the limit is not a cross-process lock.
-- **Long-lived processes (persistent sessions).** With `HMV_PERSIST=1` each
+- **Long-lived processes (persistent sessions).** With `persist: true` each
   open conversation keeps a signed-in `vibe-acp` process (about 250 MB) for
-  up to `HMV_PERSIST_IDLE_S` (default 600 s) of inactivity, plus one
-  pre-warmed spare; `HMV_PERSIST_MAX_SESSIONS` (default 3) caps them. A hard
+  up to `persist_idle_s` (default 600 s) of inactivity, plus one
+  pre-warmed spare; `persist_max_sessions` (default 3) caps them. A hard
   kill of the Hermes process (SIGKILL) can leave them running until their
   stdin closes. Vibe 3.2.3 harness tools that cannot be disabled
   (`run_typescript`, `search_tool_functions`) stay visible to the model;

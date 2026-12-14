@@ -18,7 +18,7 @@ def _fixture_account() -> dict:
 
 def test_real_fixture_maps_to_single_account_window():
     snapshot = account_to_snapshot(_fixture_account(), "fp-123")
-    assert snapshot.provider == "mistral-vibe-subscription"
+    assert snapshot.provider == "mistral-vibe-acp"
     assert snapshot.source == "vibe-acp"
     assert snapshot.plan == "Pro"
     assert snapshot.identity_fp == "fp-123"
@@ -44,7 +44,7 @@ def test_missing_or_non_dict_account_is_unavailable(account):
     assert snapshot.windows == ()
     assert snapshot.plan is None
     assert snapshot.identity_fp == "fp-123"
-    assert snapshot.provider == "mistral-vibe-subscription"
+    assert snapshot.provider == "mistral-vibe-acp"
     assert snapshot.source == "vibe-acp"
 
 

@@ -1,4 +1,4 @@
-# Mistral Vibe subscription provider for Hermes Agent
+# Mistral Vibe ACP: a Hermes Agent provider for your Vibe subscription
 
 A Hermes model-provider plugin that runs your Hermes assistant on **your own
 Mistral Vibe subscription allowance** instead of a metered API key.
@@ -19,6 +19,13 @@ supported configuration and prohibit sharing account credentials between
 users; whether unattended/scheduled assistant use is covered is not
 officially documented. See `../SECURITY.md` for the security model and residual
 risks.
+
+**Disclosure.** Independent project, not affiliated with or endorsed by
+Mistral AI or Nous Research. It uses only your own signed-in Vibe account; it
+reads no API keys and no `.env` files, sends no telemetry of its own, and writes
+only inside the profile (`vibe-home/`, `logs/hmv-persist.log` with metadata,
+`cache/hmv-context-windows.json`). Every model turn counts against your Vibe
+allowance.
 
 **Status:** preview. Turns run through the plugin's own ACP client
 (`vibe_core`), which `scripts/install-plugin.sh` vendors into the plugin
@@ -44,10 +51,14 @@ From the repository root, into the profile you want to use it with:
 scripts/install-plugin.sh "$HERMES_HOME/profiles/<profile>"
 ```
 
-It installs `plugins/model-providers/mistral-vibe-subscription/` with
-`vibe_core/` inside, and moves any previous install to
-`<profile>/plugin-backups/` (move it back to roll back). Hermes picks up the
-new version for new sessions.
+It installs `plugins/model-providers/mistral-vibe-acp/` with
+`vibe_core/` inside, and moves any previous install (including the pre-0.5
+`mistral-vibe-subscription/` directory) to `<profile>/plugin-backups/` (move it
+back to roll back). Hermes picks up the new version for new sessions.
+
+Upgrading from 0.4: the provider is now `mistral-vibe-acp` (was `mistral-vibe`),
+and the settings moved from the profile's `.env` to `config.yaml` (below); the
+plugin no longer reads `.env` files.
 
 ## Sign in (your own account, per profile)
 
@@ -58,8 +69,8 @@ per profile, with that profile's home — never the ambient `~/.vibe`:
 VIBE_HOME="$HERMES_HOME/profiles/<profile>/vibe-home" VIBE_TOKEN_STORE=file vibe --setup
 ```
 
-If you set the absolute-path override `HMV_VIBE_HOME`, use that directory as
-`VIBE_HOME` instead; the plugin resolves the same override at runtime.
+If you set the absolute-path `vibe_home` setting (below), use that directory as
+`VIBE_HOME` instead; the plugin resolves the same setting at runtime.
 
 Rules that keep this inside the consumer terms:
 
@@ -75,7 +86,7 @@ Point the profile at the provider and pick a model from Vibe's catalogue:
 
 ```bash
 hermes -p <profile> chat -q "<prompt>" --oneshot -Q \
-  --provider mistral-vibe -m <model>
+  --provider mistral-vibe-acp -m <model>
 ```
 
 The model is set explicitly per session (Vibe otherwise shares the
@@ -84,17 +95,33 @@ each profile keeps its own). `/usage` reports the Vibe subscription window
 for the signed-in account; with persistent sessions it is read from a warm
 session (data at most five minutes old) instead of starting `vibe-acp`.
 
+## Settings
+
+In the profile's `config.yaml` (declared in `plugin.yaml`'s `config_schema`):
+
+```yaml
+plugins:
+  entries:
+    mistral-vibe-acp:
+      settings:
+        persist: true             # persistent sessions, below (default false)
+        # optional
+        persist_max_sessions: 3   # conversations kept warm (plus one spare)
+        persist_idle_s: 600       # close a conversation's process after this idle time
+        persist_model: <model>    # model to pre-warm (default: model.default)
+        vibe_home: /abs/path      # this profile's VIBE_HOME (default <profile>/vibe-home)
+        bridge_python: /abs/path  # interpreter for the tool bridge (default: detected)
+```
+
+Each setting falls back to a process environment variable (`HMV_PERSIST`,
+`HMV_PERSIST_MAX_SESSIONS`, `HMV_PERSIST_IDLE_S`, `HMV_PERSIST_MODEL`,
+`HMV_VIBE_HOME`, `HMV_BRIDGE_PYTHON`). A gateway serving several profiles shares
+one environment, so set profile-specific values (above all `vibe_home`) in each
+profile's `config.yaml`. `HMV_VIBE_ACP` names the `vibe-acp` binary.
+
 ## Persistent sessions (faster turns)
 
-Off by default. Add to the profile's `.env`:
-
-```bash
-HMV_PERSIST=1
-# optional
-HMV_PERSIST_MAX_SESSIONS=3   # conversations kept warm (plus one spare)
-HMV_PERSIST_IDLE_S=600       # close a conversation's process after this idle time
-HMV_PERSIST_MODEL=<model>    # model to pre-warm (default: the profile's model.default)
-```
+Off by default (`persist: true` to turn on).
 
 Each Hermes conversation (`HERMES_SESSION_ID`) gets one `vibe-acp` process
 and one ACP session. The first completion sends Hermes' full prompt; later

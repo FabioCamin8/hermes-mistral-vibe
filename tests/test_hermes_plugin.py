@@ -222,8 +222,8 @@ def test_provider_registration_and_client(plugin: Any) -> None:
     module, registered, _ = plugin
     assert len(registered) == 1
     profile = registered[0]
-    assert profile.name == "mistral-vibe"
-    assert profile.display_name == "Mistral Vibe (ACP)"
+    assert profile.name == "mistral-vibe-acp"
+    assert profile.display_name == "Mistral Vibe ACP"
     assert profile.auth_type == "external_process"
     assert profile.process_command == "vibe-acp"
     assert profile.process_command_env_vars == ("HMV_VIBE_ACP",)
@@ -657,7 +657,7 @@ def test_fetch_account_usage_maps_budget(plugin: Any, monkeypatch: Any) -> None:
     monkeypatch.setattr(module, "_probe_session", lambda *_args, **_kwargs: {"account": holder["account"]})
 
     snapshot = registered[0].fetch_account_usage(base_url="acp://mistral-vibe", api_key="placeholder")
-    assert snapshot.provider == "mistral-vibe"
+    assert snapshot.provider == "mistral-vibe-acp"
     assert snapshot.source == "vibe_acp_account_read"
     assert snapshot.title == "Vibe subscription"
     assert snapshot.plan == "Pro"
@@ -800,21 +800,37 @@ def test_resolver_override_invalid_never_falls_back(plugin: Any, monkeypatch: An
     assert registered[0].setup_status()["available"] is False
 
 
-def test_profile_vibe_home_reads_profile_env_file(plugin: Any, monkeypatch: Any, tmp_path: Any) -> None:
+def test_profile_vibe_home_comes_from_plugin_settings_never_env_files(
+    plugin: Any, monkeypatch: Any, tmp_path: Any
+) -> None:
     module, _, _ = plugin
     monkeypatch.delenv("HMV_VIBE_HOME", raising=False)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    (tmp_path / ".env").write_text(
-        "# comment\nHMV_VIBE_HOME=/some/abs/home/.vibe\nOTHER_SECRET=nope\n", encoding="utf-8"
-    )
-    assert str(module._profile_vibe_home()) == "/some/abs/home/.vibe"
-    # The served profile's .env wins over the process env: a gateway launched
-    # under another profile must never inherit that profile's home (round-4 review).
-    monkeypatch.setenv("HMV_VIBE_HOME", "/env/loses/.vibe")
-    assert str(module._profile_vibe_home()) == "/some/abs/home/.vibe"
-    # Without a file entry the process env is the fallback.
-    (tmp_path / ".env").write_text("# no override here\n", encoding="utf-8")
-    assert str(module._profile_vibe_home()) == "/env/loses/.vibe"
+    settings: dict[str, Any] = {}
+    monkeypatch.setattr(module, "_plugin_settings", lambda: settings)
+    (tmp_path / ".env").write_text("HMV_VIBE_HOME=/from/env/file/.vibe\n", encoding="utf-8")
+    assert module._profile_vibe_home() == tmp_path / "vibe-home"  # .env files are never read
+    monkeypatch.setenv("HMV_VIBE_HOME", "/process/env/.vibe")
+    assert str(module._profile_vibe_home()) == "/process/env/.vibe"
+    settings["vibe_home"] = "/profile/setting/.vibe"  # the served profile's setting wins
+    assert str(module._profile_vibe_home()) == "/profile/setting/.vibe"
+    settings["vibe_home"] = "relative/.vibe"  # not absolute: ignored, like the env var
+    monkeypatch.delenv("HMV_VIBE_HOME")
+    assert module._profile_vibe_home() == tmp_path / "vibe-home"
+
+
+def test_plugin_settings_read_the_served_profile_config(plugin: Any, monkeypatch: Any) -> None:
+    module, _, _ = plugin
+    settings = {"persist": True, "persist_idle_s": 90}
+    config = {"plugins": {"entries": {"mistral-vibe-acp": {"settings": settings}}}}
+    fake = SimpleNamespace(load_config_readonly=lambda: config)
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", fake)
+    monkeypatch.setitem(sys.modules, "hermes_cli", SimpleNamespace(config=fake))
+    assert module._setting("persist") == "1"
+    assert module._persist_settings() == {"max_sessions": 3, "idle_s": 90.0}
+    config["plugins"] = {"entries": {"other": {}}}
+    monkeypatch.delenv("HMV_PERSIST", raising=False)
+    assert module._persist_settings() is None
 
 
 def test_assert_supported_agent_version_exact_token_and_rc0(plugin: Any, monkeypatch: Any) -> None:
@@ -982,7 +998,8 @@ def persist(plugin: Any, monkeypatch: Any, tmp_path: Any) -> Any:
 
     home = tmp_path / "profile"
     home.mkdir()
-    (home / ".env").write_text("HMV_PERSIST=1\n", encoding="utf-8")
+    settings = {"persist": True}
+    monkeypatch.setattr(module, "_plugin_settings", lambda: settings)
     monkeypatch.setattr(module, "_hermes_home", lambda: home)
     monkeypatch.setattr(module, "_conversation_id", lambda: "session-1")
     monkeypatch.setattr(module, "_in_auxiliary_call", lambda: False)
@@ -1108,7 +1125,7 @@ def test_persist_off_or_no_session_id_use_per_turn_path(persist: Any, monkeypatc
     assert client._create_chat_completion(model="acp", messages=[]) == "TURN"
     monkeypatch.setattr(module, "_conversation_id", lambda: "")
     assert client._create_chat_completion(model=_MODEL, messages=_turns(("user", "x"))) == "TURN"
-    (home / ".env").write_text("HMV_PERSIST=0\n", encoding="utf-8")
+    monkeypatch.setattr(module, "_plugin_settings", lambda: {"persist": False})
     monkeypatch.setattr(module, "_conversation_id", lambda: "session-1")
     assert client._create_chat_completion(model=_MODEL, messages=_turns(("user", "x"))) == "TURN"
     assert len(calls) == 3 and _FakeSession.opened == 0
@@ -1200,12 +1217,13 @@ def test_bridge_python_prefers_the_environment_venv(plugin: Any, monkeypatch: An
     site.mkdir(parents=True)
     (venv / "bin").mkdir()
     (venv / "bin" / "python").write_text("", encoding="utf-8")
-    monkeypatch.setattr(module, "_profile_env_value", lambda name: None)
+    monkeypatch.setattr(module, "_plugin_settings", lambda: {})
+    monkeypatch.delenv("HMV_BRIDGE_PYTHON", raising=False)
     monkeypatch.setattr(sys, "path", ["/nowhere", str(site)])
     assert module._bridge_python() == sys.executable  # no pyvenv.cfg: not a venv
     (venv / "pyvenv.cfg").write_text("home = /x\n", encoding="utf-8")
     assert module._bridge_python() == str(venv / "bin" / "python")
-    monkeypatch.setattr(module, "_profile_env_value", lambda name: "/opt/py/bin/python3")
+    monkeypatch.setattr(module, "_plugin_settings", lambda: {"bridge_python": "/opt/py/bin/python3"})
     assert module._bridge_python() == "/opt/py/bin/python3"
 
 

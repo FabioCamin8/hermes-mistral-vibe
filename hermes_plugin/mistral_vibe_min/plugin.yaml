@@ -1,5 +1,33 @@
-name: mistral-vibe-subscription-provider
+name: mistral-vibe-acp
+label: Mistral Vibe ACP
 kind: model-provider
-version: 0.4.0
-description: Hermes provider for your Mistral Vibe subscription via stock vibe-acp (ACP), one account per person
+version: 0.5.0
+description: >-
+  Hermes model provider for your own Mistral Vibe subscription, through the stock
+  vibe-acp agent (ACP over stdio). One Vibe account per person; no API key.
 author: Fabio Camin8
+license: MIT
+homepage: https://github.com/FabioCamin8/hermes-mistral-vibe
+requires_hermes: ">=1.0.3"
+config_schema:
+  vibe_home:
+    type: str
+    description: Absolute path of this profile's private VIBE_HOME (default <profile>/vibe-home).
+  persist:
+    type: bool
+    default: false
+    description: Keep one warm vibe-acp session per conversation and send only new messages.
+  persist_max_sessions:
+    type: int
+    default: 3
+    description: Conversations kept warm (plus one pre-warmed spare).
+  persist_idle_s:
+    type: int
+    default: 600
+    description: Close a conversation's process after this many idle seconds.
+  persist_model:
+    type: str
+    description: Model to pre-warm at gateway start (default model.default when this provider is selected).
+  bridge_python:
+    type: str
+    description: Absolute path of an interpreter that can import Hermes, for the tool bridge.

@@ -9,7 +9,7 @@ import math
 from dataclasses import dataclass
 from datetime import datetime
 
-PROVIDER = "mistral-vibe-subscription"
+PROVIDER = "mistral-vibe-acp"
 SOURCE = "vibe-acp"
 
 
