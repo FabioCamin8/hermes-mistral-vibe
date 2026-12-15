@@ -1036,3 +1036,26 @@ def test_persist_events_log_to_the_creating_profile(plugin: Any, monkeypatch: An
     pool.shutdown()
     assert "spare_ready" in (profile / "logs" / "hmv-persist.log").read_text(encoding="utf-8")
     assert not (other / "logs").exists()
+
+
+def _launcher(tmp_path: Path, interpreter_body: str) -> tuple[str, ...]:
+    tmp_path.mkdir()
+    """A fake ``vibe-acp`` whose shebang names a fake interpreter running *interpreter_body*."""
+    interpreter = tmp_path / "python3"
+    interpreter.write_text("#!/bin/sh\n" + interpreter_body)
+    interpreter.chmod(0o755)
+    launcher = tmp_path / "vibe-acp"
+    launcher.write_text(f"#!{interpreter}\nprint('vibe')\n")
+    launcher.chmod(0o755)
+    return (str(launcher),)
+
+
+def test_vibe_mcp_probe_names_only_a_missing_cryptography(plugin: Any, tmp_path: Path) -> None:
+    module, _, _ = plugin
+    missing = "echo \"ModuleNotFoundError: No module named 'cryptography'\" >&2; exit 1\n"
+    assert module._vibe_mcp_missing(_launcher(tmp_path / "a", missing)) is True
+    assert module._vibe_mcp_missing(_launcher(tmp_path / "b", "exit 0\n")) is False
+    crash = "echo 'Segmentation fault' >&2; exit 139\n"
+    assert module._vibe_mcp_missing(_launcher(tmp_path / "c", crash)) is False
+    assert module._vibe_mcp_missing(_launcher(tmp_path / "d", "sleep 5\n"), timeout=0.2) is False
+    assert module._vibe_mcp_missing((str(tmp_path / "absent"),)) is False

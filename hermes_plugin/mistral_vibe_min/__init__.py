@@ -972,6 +972,37 @@ def _probe_bridge(entry: dict[str, Any], timeout: float = 60.0) -> list[str] | s
     return f"no tools/list reply (exit {done.returncode})"
 
 
+def _vibe_interpreter(command: tuple[str, ...]) -> str | None:
+    """The interpreter a ``vibe-acp`` launcher names in its shebang (None when not an absolute one)."""
+    path = shutil.which(command[0]) if command else None
+    try:
+        with open(path or "", "rb") as fh:
+            first = fh.readline(512).decode("utf-8", "replace").strip()
+    except OSError:
+        return None
+    interpreter = first[2:].strip().split(" ")[0] if first.startswith("#!") else ""
+    return interpreter if os.path.isabs(interpreter) and "python" in Path(interpreter).name else None
+
+
+def _vibe_mcp_missing(command: tuple[str, ...], timeout: float = 15.0) -> bool:
+    """True only when Vibe's interpreter clearly lacks ``cryptography.exceptions``.
+
+    Vibe's MCP client imports it; without it Vibe drops every MCP server, the bridge included, while
+    its own turns still run. Any other failure (no interpreter, timeout, unrelated error) is False,
+    so the warning never names the wrong cause."""
+    interpreter = _vibe_interpreter(command)
+    if interpreter is None:
+        return False
+    try:
+        done = subprocess.run([interpreter, "-I", "-c", "import cryptography.exceptions"],
+                              capture_output=True, text=True, timeout=timeout,
+                              env={"PATH": os.environ.get("PATH", "")}, start_new_session=True)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode != 0 and "cryptography" in done.stderr and (
+        "ModuleNotFoundError" in done.stderr or "ImportError" in done.stderr)
+
+
 def _in_gateway_process() -> bool:
     forced = (os.environ.get("HMV_PERSIST_PREWARM") or "").strip()
     if forced in ("0", "1"):
@@ -993,6 +1024,7 @@ def _persist_prewarm_at_load() -> None:
             return
         spec = _session_spec(model)
         home, entry = _hermes_home(), _bridge_entry()  # resolved here: the thread has no profile context
+        command = _session_command()
     except Exception as exc:  # prewarm is an optimisation; never break plugin loading
         _persist_log(event="prewarm_skipped", error=type(exc).__name__)
         return
@@ -1004,6 +1036,10 @@ def _persist_prewarm_at_load() -> None:
             _persist_log(home, event="bridge_probe_failed", detail=detail)
         else:
             _persist_log(home, event="bridge_probe_ok", tools=len(tools))
+        if _vibe_mcp_missing(command):
+            _persist_log(home, event="vibe_mcp_unavailable",
+                         detail="Vibe's interpreter cannot import cryptography.exceptions, so Vibe "
+                                "drops every MCP server (no Hermes tools). Reinstall mistral-vibe.")
 
     # The spare build starts now (its own thread), so a turn arriving right after a load or a
     # restart waits for it instead of starting a second process; the bridge check runs alongside.
