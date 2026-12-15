@@ -1059,3 +1059,32 @@ def test_vibe_mcp_probe_names_only_a_missing_cryptography(plugin: Any, tmp_path:
     assert module._vibe_mcp_missing(_launcher(tmp_path / "c", crash)) is False
     assert module._vibe_mcp_missing(_launcher(tmp_path / "d", "sleep 5\n"), timeout=0.2) is False
     assert module._vibe_mcp_missing((str(tmp_path / "absent"),)) is False
+
+
+def test_vibe_cost_reaches_hermes_as_included_with_the_list_price(plugin: Any, monkeypatch: Any) -> None:
+    module, _, _ = plugin
+    pricing = ModuleType("agent.usage_pricing")
+
+    @dataclasses.dataclass(frozen=True)
+    class CostResult:
+        amount_usd: Any
+        status: str
+        source: str
+        label: str
+        notes: tuple[str, ...] = ()
+
+    pricing.CostResult = CostResult  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "agent.usage_pricing", pricing)
+    reply = SimpleNamespace(cost_usd=0.0123, gate=SimpleNamespace(payg_state="unverified"))
+    usage = module._completion_from_reply("OK", {"inputTokens": 10, "outputTokens": 1}, _MODEL, reply).usage
+    raw = usage.model_dump()  # what Hermes keeps as CanonicalUsage.raw_usage
+    assert raw["prompt_tokens"] == 10 and raw["prompt_tokens_details"] == {"cached_tokens": 0}
+    profile = module._PROFILE
+    included = profile.get_usage_cost(_MODEL, SimpleNamespace(raw_usage=raw))
+    assert (included.status, included.amount_usd, included.notes) == (
+        "included", 0, ("Vibe list price 0.0123 USD",))
+    payg = profile.get_usage_cost(_MODEL, SimpleNamespace(raw_usage={**raw, "vibe_payg": "enabled"}))
+    assert (payg.status, str(payg.amount_usd)) == ("estimated", "0.0123")
+    unpriced = profile.get_usage_cost(_MODEL, SimpleNamespace(raw_usage={**raw, "vibe_cost_usd": None}))
+    assert (unpriced.status, unpriced.notes) == ("included", ())
+    assert profile.get_usage_cost(_MODEL, SimpleNamespace(raw_usage={"prompt_tokens": 1})) is None

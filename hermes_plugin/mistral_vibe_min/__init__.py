@@ -22,6 +22,7 @@ import threading
 import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -899,7 +900,15 @@ def _store_put(key: str, record: dict[str, Any] | None) -> None:
             pass
 
 
-def _completion_from_reply(text: str, usage: dict[str, Any], model: str) -> Any:
+class _Usage(SimpleNamespace):
+    """OpenAI-shaped usage; ``model_dump`` is how Hermes keeps it as ``raw_usage`` (cost hook)."""
+
+    def model_dump(self) -> dict[str, Any]:
+        data = {k: v for k, v in vars(self).items() if k != "prompt_tokens_details"}
+        return {**data, "prompt_tokens_details": dict(vars(self.prompt_tokens_details))}
+
+
+def _completion_from_reply(text: str, usage: dict[str, Any], model: str, reply: Any = None) -> Any:
     from types import SimpleNamespace
 
     def count(*names: str) -> int:
@@ -913,13 +922,20 @@ def _completion_from_reply(text: str, usage: dict[str, Any], model: str) -> Any:
     completion_tokens = count("outputTokens", "output_tokens")
     return SimpleNamespace(
         choices=[SimpleNamespace(message=message, finish_reason="tool_calls" if tool_calls else "stop")],
-        usage=SimpleNamespace(
+        usage=_Usage(
             prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
             total_tokens=count("totalTokens", "total_tokens") or prompt_tokens + completion_tokens,
             prompt_tokens_details=SimpleNamespace(
-                cached_tokens=count("cachedReadTokens", "cached_read_tokens"))),
+                cached_tokens=count("cachedReadTokens", "cached_read_tokens")),
+            vibe_cost_usd=getattr(reply, "cost_usd", None),
+            vibe_payg=getattr(getattr(reply, "gate", None), "payg_state", None)),
         model=model,
     )
+
+
+def _cost_field(reply: Any) -> dict[str, Any]:
+    cost = getattr(reply, "cost_usd", None)
+    return {} if cost is None else {"cost_usd": cost}
 
 
 def _tools_field(reply: Any) -> dict[str, Any]:
@@ -1108,7 +1124,7 @@ class VibeClient:
         if stream:
             return self._stream(spec, model, messages, tools, tool_choice, timeout)
         reply = self._turn(spec, model, messages, tools, tool_choice, timeout)
-        return _completion_from_reply(reply.text, reply.usage, model)
+        return _completion_from_reply(reply.text, reply.usage, model, reply)
 
     def _turn(self, spec: Any, model: str, messages: list[dict[str, Any]], tools: Any, tool_choice: Any,
               timeout: Any) -> Any:
@@ -1171,7 +1187,8 @@ class VibeClient:
                 worker.join(30)
         if "error" in outcome:
             raise outcome["error"]
-        completion = _completion_from_reply(outcome["reply"].text, outcome["reply"].usage, model)
+        reply = outcome["reply"]
+        completion = _completion_from_reply(reply.text, reply.usage, model, reply)
         message = completion.choices[0].message
         # The parser strips and joins what surrounds the tool calls: send only what was not shown.
         # shortcut: a bare-JSON tool call (no <tool_call> tag, Hermes' fallback parse) has already been
@@ -1217,7 +1234,7 @@ class VibeClient:
         _persist_log(event="completion", mode="one_shot", n_msgs=len(messages), prompt_chars=len(text),
                      setup_s=round(ready - began, 2), prompt_s=round(reply.prompt_s, 2),
                      tokens={k: v for k, v in reply.usage.items() if isinstance(v, (int, float))},
-                     **_tools_field(reply))
+                     **_cost_field(reply), **_tools_field(reply))
         return reply
 
     def _note_gate(self, reply: Any) -> None:
@@ -1286,7 +1303,7 @@ class VibeClient:
                      prompt_s=round(reply.prompt_s, 2),
                      ttft_s=None if reply.ttft_s is None else round(reply.ttft_s, 2),
                      tokens={k: v for k, v in reply.usage.items() if isinstance(v, (int, float))},
-                     **_tools_field(reply), **pool.stats())
+                     **_cost_field(reply), **_tools_field(reply), **pool.stats())
         return reply
 
     @staticmethod
@@ -1318,7 +1335,7 @@ class VibeClient:
         _persist_log(event="aux_completion", mode=mode, n_msgs=len(messages), prompt_chars=len(text),
                      setup_s=round(ready - began, 2), prompt_s=round(reply.prompt_s, 2),
                      tokens={k: v for k, v in reply.usage.items() if isinstance(v, (int, float))},
-                     **_tools_field(reply), **pool.stats())
+                     **_cost_field(reply), **_tools_field(reply), **pool.stats())
         return reply
 
     def _prompt_cancellable(self, session: Any, text: str, timeout: Any) -> Any:
@@ -1414,6 +1431,29 @@ class VibeProviderProfile(ProviderProfile):
             ),
             "login_command": login_argv,
         }
+
+    def get_usage_cost(self, model: str, usage: Any) -> Any | None:
+        """Turns on the Vibe subscription are included; Vibe's own list price goes in the notes.
+
+        With pay-as-you-go enabled (only if allowed) a turn may be charged: then Vibe's price is the
+        estimate. None (Hermes' own lookup) for usage this plugin did not produce."""
+        raw = getattr(usage, "raw_usage", None)
+        if not isinstance(raw, dict) or "vibe_cost_usd" not in raw:
+            return None
+        try:
+            from agent.usage_pricing import CostResult
+        except Exception:
+            return None
+        price = raw.get("vibe_cost_usd")
+        priced = isinstance(price, (int, float)) and not isinstance(price, bool)
+        price = Decimal(str(price)) if priced else None
+        notes = () if price is None else (f"Vibe list price {price} USD",)
+        if raw.get("vibe_payg") == "enabled":
+            return CostResult(amount_usd=price, status="estimated" if price is not None else "unknown",
+                              source="provider_cost_api" if price is not None else "none",
+                              label=f"~${price}" if price is not None else "n/a", notes=notes)
+        return CostResult(amount_usd=Decimal(0), status="included", source="none", label="included",
+                          notes=notes)
 
     def get_model_context_length(self, model: str) -> int | None:
         """The window Vibe itself reports for *model*, else Hermes' lookup.

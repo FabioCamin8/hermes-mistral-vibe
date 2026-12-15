@@ -123,6 +123,21 @@ class SessionReply:
     ttft_s: float | None
     gate: GateDecision
     tools: list[dict[str, Any]] = field(default_factory=list)
+    cost_usd: float | None = None  # this turn's share of Vibe's own session charge (list price, USD)
+
+
+def _cost_reading(notifications: Any, session_id: str | None) -> float | None:
+    """The last cumulative session charge Vibe reported (``usage_update.cost``, USD), or None."""
+    reading = None
+    for message in notifications:
+        params = message.get("params") or {}
+        update = params.get("update") or {}
+        cost = update.get("cost") if update.get("sessionUpdate") == "usage_update" else None
+        usd = isinstance(cost, dict) and cost.get("currency", "USD") == "USD"
+        amount = cost.get("amount") if usd else None
+        if params.get("sessionId") == session_id and isinstance(amount, (int, float)) and amount >= 0:
+            reading = float(amount)
+    return reading
 
 
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
@@ -168,6 +183,7 @@ class PersistentSession:
         self.last_used = self.opened_at
         self.closed = False
         self.session_id: str | None = None
+        self._cost_seen: float | None = None  # Vibe's cumulative charge at the end of the last turn
         self.echoes: dict[str, Any] = {}
         self.gate: AccountGate | None = None
         self.fingerprint_path = spec.vibe_home.parent / ".hmv-identity-fingerprint"
@@ -224,7 +240,7 @@ class PersistentSession:
             if not isinstance(session_id, str) or not session_id:
                 raise TurnError("session/new returned no session id")
             created = created if isinstance(created, dict) else {}
-            self.session_id = session_id
+            self.session_id, self._cost_seen = session_id, None
             transport.policy.set_expected_session(session_id)
             options = created.get("configOptions") if isinstance(created, dict) else None
             available = (
@@ -373,6 +389,7 @@ class PersistentSession:
                 None,
             )
             reply_text, usage_update, tool_calls = _collect_prompt_updates(updates)
+            cost = self._turn_cost(client.notifications[:start], updates)
             tools = _tool_timeline(updates, times)
             _note_context_window(self.spec.model, updates)
             # A long-lived session must not grow without bound; the policy only needs this turn's.
@@ -382,7 +399,20 @@ class PersistentSession:
         self.last_used = self._clock()
         usage = result.get("usage") if isinstance(result.get("usage"), dict) else (usage_update or {})
         stop = result.get("stopReason") if isinstance(result.get("stopReason"), str) else None
-        return SessionReply(reply_text, usage, tool_calls, stop, ended - began, ttft, decision, tools)
+        return SessionReply(reply_text, usage, tool_calls, stop, ended - began, ttft, decision, tools, cost)
+
+    def _turn_cost(self, before: list[dict[str, Any]], updates: list[dict[str, Any]]) -> float | None:
+        """The rise of Vibe's cumulative charge since the last turn; a lower reading is a meter that
+        restarted. Vibe sends its last reading of a turn after the reply, so that part is counted with
+        the next turn: per-turn figures can shift by one turn, the session total does not."""
+        reading = _cost_reading([*before, *updates], self.session_id)
+        if reading is None:  # no new reading: no charge, or none ever (no price published)
+            return None if self._cost_seen is None else 0.0
+        seen = self._cost_seen
+        if seen is None:  # first turn: what Vibe reported at open (a resumed session's past) is not ours
+            seen = _cost_reading(before, self.session_id) or 0.0
+        self._cost_seen = reading
+        return round(reading - seen if reading >= seen else reading, 6)
 
     def cancel(self) -> bool:
         """Ask Vibe to stop the running prompt. Called WITHOUT ``lock`` (from another thread).

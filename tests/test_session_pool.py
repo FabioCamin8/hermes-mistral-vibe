@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -432,3 +433,25 @@ def test_renew_with_resume_id_reattaches_a_saved_session(make_spec, tmp_path):
     assert methods.count("session/resume") == 1 and methods.count("session/new") == 1
     # the resumed session gets the same explicit config echoes as a new one (gate: cached decision)
     assert methods[methods.index("session/resume") + 1] == "session/set_config_option"
+
+
+def _usage_update(amount, session_id="fake-1"):
+    update = {"sessionUpdate": "usage_update", "used": 1, "size": 400000}
+    if amount is not None:
+        update["cost"] = {"amount": amount, "currency": "USD"}
+    params = {"sessionId": session_id, "update": update}
+    return {"jsonrpc": "2.0", "method": "session/update", "params": params}
+
+
+def test_turn_cost_is_the_rise_of_vibes_session_charge():
+    session = SimpleNamespace(session_id="fake-1", _cost_seen=None)
+    turn_cost = PersistentSession._turn_cost
+    opened = [_usage_update(0.5), _usage_update(9.0, "other-session")]  # a resumed session's past spend
+    assert turn_cost(session, opened, [_usage_update(0.75)]) == 0.25
+    assert turn_cost(session, [], [_usage_update(None)]) == 0.0  # no new reading
+    assert turn_cost(SimpleNamespace(session_id="fake-1", _cost_seen=None), [], [_usage_update(None)]) is None
+    assert turn_cost(session, [_usage_update(0.9)], [_usage_update(1.0)]) == 0.25  # 0.9 arrived after a reply
+    assert turn_cost(session, [], []) == 0.0  # nothing new: no charge
+    assert turn_cost(session, [], [_usage_update(0.1)]) == 0.1  # a meter that restarted
+    fresh = SimpleNamespace(session_id="fake-1", _cost_seen=None)
+    assert turn_cost(fresh, [], [_usage_update(0.2), _usage_update(0.3)]) == 0.3
