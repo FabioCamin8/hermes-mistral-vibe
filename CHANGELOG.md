@@ -14,6 +14,9 @@ Notable changes, newest first. The format follows
 - Hermes records Vibe turns as included in the subscription
   (`subscription_included`) instead of an unknown cost. When Vibe prices the
   model, its list price is kept in the cost notes and in the log (`cost_usd`).
+- `resume_failed` in the log says why a saved session could not be resumed
+  (`cause`: `busy` when another `vibe-acp` process has it open, `not_found`, or
+  `other`) before the turn falls back to the full history.
 
 ### Changed
 
