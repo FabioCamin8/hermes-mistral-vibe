@@ -27,3 +27,6 @@ select = ["E", "F", "W", "I", "B", "UP"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = [".", "hermes_plugin/mistral_vibe_min"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["vibe_core", "fake_acp"]
