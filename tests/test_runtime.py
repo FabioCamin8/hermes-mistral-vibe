@@ -8,7 +8,6 @@ import time
 from pathlib import Path
 
 import pytest
-
 from vibe_core.runtime import bytecode_cache_dir, kill_group, scrub_env, spawn
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -182,7 +181,7 @@ def test_spawn_child_is_stopped_when_the_parent_exits_without_closing(tmp_path):
     script = tmp_path / "leaky_driver.py"
     script.write_text(
         "import sys\n"
-        "sys.path.insert(0, sys.argv[1])\n"
+        "sys.path.insert(0, sys.argv[1] + '/hermes_plugin/mistral_vibe_min')\n"
         "from vibe_core.runtime import spawn\n"
         "proc = spawn([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
         "             env={'PATH': '/usr/bin'}, cwd=sys.argv[1])\n"

@@ -117,6 +117,16 @@ def plugin(tmp_path: Any, monkeypatch: Any) -> Any:
     )
 
     module_name = "_hmv_mistral_vibe_test"
+    # The plugin imports its own vibe_core as <package>.vibe_core: point that at the modules these
+    # tests import and patch as vibe_core.
+    import vibe_core
+    core = {f"{module_name}.vibe_core": vibe_core}
+    subs = ("acp", "bridge", "client", "failures", "gate", "profiles", "runtime", "session_pool", "usage")
+    for sub in subs:
+        core[f"{module_name}.vibe_core.{sub}"] = importlib.import_module(f"vibe_core.{sub}")
+    for name in core:
+        saved.setdefault(name, sys.modules.get(name, _MISSING))
+    sys.modules.update(core)
     spec = importlib.util.spec_from_file_location(module_name, _PLUGIN_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

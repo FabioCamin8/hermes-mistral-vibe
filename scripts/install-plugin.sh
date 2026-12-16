@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Install the provider plugin into one Hermes profile, with vibe_core vendored inside it.
+# Install the provider plugin from this checkout into one Hermes profile (vibe_core is inside it).
 #
 #   scripts/install-plugin.sh <hermes-profile-home>      e.g. ~/.hermes/profiles/vibe-test
 #
-# The plugin directory gets its own copy of vibe_core (zero dependencies), so it
-# works whatever interpreter the Hermes gateway runs on. The previous install is
+# The plugin directory carries its own vibe_core (zero dependencies), so it works
+# whatever interpreter the Hermes gateway runs on. The previous install is
 # moved to <profile>/plugin-backups/mistral-vibe-acp.<timestamp> (rollback =
 # move it back). An install under the pre-0.5 directory name (mistral-vibe-subscription)
 # is moved there too: both would register a Vibe provider. Backups and staging stay OUTSIDE model-providers/: Hermes loads every
@@ -27,7 +27,6 @@ chmod 700 "$backups"
 stage="$(mktemp -d "$backups/.stage.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 cp -r "$repo/hermes_plugin/mistral_vibe_min/." "$stage/"
-cp -r "$repo/vibe_core" "$stage/vibe_core"
 find "$stage" -name __pycache__ -type d -prune -exec rm -rf {} +
 chmod -R go-w "$stage"
 chmod 755 "$stage"
@@ -45,4 +44,4 @@ if [[ -e "$legacy" ]]; then
 fi
 mv "$stage" "$dest"
 trap - EXIT
-echo "installed: $dest (vibe_core vendored)"
+echo "installed: $dest"

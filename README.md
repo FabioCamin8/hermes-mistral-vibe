@@ -14,34 +14,41 @@ the transport Mistral's docs name for third-party ACP clients).
   a small MCP bridge; Vibe's built-in tools are disabled.
 - Policy wording, kept exact: **documented mechanism, one seat per person**.
 
-**Status:** preview. Works end-to-end on a test Hermes profile; not yet a
-finished product.
+**Your account, your responsibility.** Each user runs it with their own
+Mistral account and Vibe subscription and is responsible for using it within
+Mistral's terms and their plan's limits. It drives Vibe's documented ACP agent
+as shipped and never shares, pools or proxies accounts. Not affiliated with
+Mistral AI or Nous Research.
+
+**Status:** preview, tested on Linux with Hermes 1.0.3. Changes:
+[`CHANGELOG.md`](CHANGELOG.md).
 
 ## Quick start
 
-Requirements: Hermes Agent with profiles, Python 3.11+, `mistral-vibe` 3.2.3
-or 3.2.1 (`uv tool install mistral-vibe==3.2.3`), and your own Mistral account
+Requirements: Hermes Agent 1.0.3+, Python 3.11+, `mistral-vibe` 3.2.3 or
+3.2.1 (`uv tool install mistral-vibe==3.2.3`), and your own Mistral account
 with a Vibe subscription. No API key is used: do not set `MISTRAL_API_KEY`.
 
 ```bash
-# 1. install the plugin (with vibe_core vendored inside it) into a Hermes profile
-scripts/install-plugin.sh "$HERMES_HOME/profiles/<profile>"
+# 1. install the plugin into a Hermes profile
+hermes -p <profile> plugins install FabioCamin8/hermes-mistral-vibe#hermes_plugin/mistral_vibe_min
 
 # 2. sign in once, with that profile's own Vibe home
 VIBE_HOME="$HERMES_HOME/profiles/<profile>/vibe-home" VIBE_TOKEN_STORE=file vibe --setup
 
 # 3. use it
-hermes -p <profile> chat -q "hello" --oneshot -Q --provider mistral-vibe -m <model>
+hermes -p <profile> chat -q "hello" --oneshot -Q --provider mistral-vibe-acp -m <model>
 ```
 
-Full install, configuration and known limits:
-[`hermes_plugin/README.md`](hermes_plugin/README.md). Security model and
-residual risks: [`SECURITY.md`](SECURITY.md). For a shared multi-user host,
-see `scripts/install-vibe-shared.sh`.
+Full install (also from a checkout), configuration and known limits:
+[`hermes_plugin/mistral_vibe_min/README.md`](hermes_plugin/mistral_vibe_min/README.md).
+Security model and residual risks: [`SECURITY.md`](SECURITY.md). For a shared
+multi-user host, see `scripts/install-vibe-shared.sh`.
 
 ## Roadmap
 
-- Stream tokens to Hermes (needs a Hermes core change for `acp://` providers).
+- Turn streaming on once Hermes streams `acp://` providers (the client already
+  streams; Hermes PR #160819).
 - Broaden the supported `mistral-vibe` versions after each one is verified.
 - Bridge more Hermes tools where it can be done safely.
 
@@ -57,8 +64,8 @@ bash scripts/secret-scan.sh
 
 | Path | Content |
 |---|---|
-| `hermes_plugin/` | The Hermes provider plugin |
-| `vibe_core/` | Gate / ACP client / runtime code (internal, not a public API) |
+| `hermes_plugin/mistral_vibe_min/` | The Hermes provider plugin (what Hermes installs) |
+| `hermes_plugin/mistral_vibe_min/vibe_core/` | Gate / ACP client / runtime code (internal, not a public API) |
 | `fake_acp/` | Offline stdio fake of the Vibe ACP wire contract, used by the tests |
 | `tests/` | Offline tests and fixtures |
 | `scripts/` | Shared-host Vibe install, secret scan |

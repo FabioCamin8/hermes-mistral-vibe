@@ -73,7 +73,7 @@ def run_api(size: int, runs: int) -> list[dict]:
 
 
 def run_acp(size: int, runs: int) -> list[dict]:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hermes_plugin" / "mistral_vibe_min"))
     from vibe_core import session_pool as sp
 
     spec = sp.SessionSpec(vibe_home=Path(os.environ["VIBE_HOME"]), model=MODEL, timeout=600)

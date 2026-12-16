@@ -17,8 +17,15 @@ This is a *documented mechanism, one seat per person* — not a claim that
 Mistral has approved this exact use. Mistral's docs describe ACP clients as a
 supported configuration and prohibit sharing account credentials between
 users; whether unattended/scheduled assistant use is covered is not
-officially documented. See `../SECURITY.md` for the security model and residual
+officially documented. See [SECURITY.md](https://github.com/FabioCamin8/hermes-mistral-vibe/blob/main/SECURITY.md) for the security model and residual
 risks.
+
+**Your account, your responsibility.** Each user runs this plugin with their
+own Mistral account and their own Vibe subscription, signed in on their own
+machine, and is responsible for using it within Mistral's terms and their
+plan's limits. The plugin uses Vibe's documented ACP agent as shipped; it does
+not share, pool or proxy accounts, and the authors take no responsibility for
+how an account is used (see the MIT licence).
 
 **Disclosure.** Independent project, not affiliated with or endorsed by
 Mistral AI or Nous Research. It uses only your own signed-in Vibe account; it
@@ -28,8 +35,8 @@ only inside the profile (`vibe-home/`, `logs/hmv-persist.log` with metadata,
 allowance.
 
 **Status:** preview. Turns run through the plugin's own ACP client
-(`vibe_core`), which `scripts/install-plugin.sh` vendors into the plugin
-directory, so nothing has to be installed into the interpreter Hermes runs on.
+(`vibe_core/`, inside this plugin directory), so nothing has to be installed
+into the interpreter Hermes runs on.
 The client uses Hermes' published plugin API (`providers`, `hermes_cli.config`,
 `gateway.session_context.get_session_env`) and `agent.acp_openai_bridge`, the
 helper module Hermes' own ACP clients share (it declares `__all__` but is not
@@ -42,8 +49,8 @@ explicit model, tool bridge) and closes it after the reply.
 
 ## Requirements
 
-- A Hermes Agent install with profiles (the plugin registers the provider
-  `mistral-vibe`).
+- Hermes Agent 1.0.3 or newer (the plugin registers the provider
+  `mistral-vibe-acp`). Tested on Linux.
 - `mistral-vibe` **3.2.3** or **3.2.1** (pinned), installed so `vibe` and
   `vibe-acp` are on `PATH`, e.g. `uv tool install mistral-vibe==3.2.3`. The
   plugin checks the agent version and refuses other versions.
@@ -53,16 +60,27 @@ explicit model, tool bridge) and closes it after the reply.
 
 ## Install
 
-From the repository root, into the profile you want to use it with:
+With Hermes' plugin installer, into the profile you want to use it with
+(`-p <profile>` selects it; omit it for the default profile):
+
+```bash
+hermes -p <profile> plugins install FabioCamin8/hermes-mistral-vibe#hermes_plugin/mistral_vibe_min
+```
+
+Update it later with `hermes -p <profile> plugins update mistral-vibe-acp`, and
+remove it with `hermes -p <profile> plugins remove mistral-vibe-acp`.
+
+From a checkout of the repository instead:
 
 ```bash
 scripts/install-plugin.sh "$HERMES_HOME/profiles/<profile>"
 ```
 
-It installs `plugins/model-providers/mistral-vibe-acp/` with
-`vibe_core/` inside, and moves any previous install (including the pre-0.5
-`mistral-vibe-subscription/` directory) to `<profile>/plugin-backups/` (move it
-back to roll back). Hermes picks up the new version for new sessions.
+It installs `plugins/model-providers/mistral-vibe-acp/` and moves any previous
+install (including the pre-0.5 `mistral-vibe-subscription/` directory) to
+`<profile>/plugin-backups/` (move it back to roll back). Hermes picks up the new
+version for new sessions. Use one of the two ways, not both: two installs would
+register the provider twice.
 
 Upgrading from 0.4: the provider is now `mistral-vibe-acp` (was `mistral-vibe`),
 and the settings moved from the profile's `.env` to `config.yaml` (below); the
@@ -83,14 +101,16 @@ If you set the absolute-path `vibe_home` setting (below), use that directory as
 Rules that keep this inside the consumer terms:
 
 - **One person, one account, one seat.** Never share, copy, or pool a
-  `VIBE_HOME` / credential between people or machines (see `../SECURITY.md`).
+  `VIBE_HOME` / credential between people or machines (see [SECURITY.md](https://github.com/FabioCamin8/hermes-mistral-vibe/blob/main/SECURITY.md)).
 - In the Mistral console, keep **PAYG off** and set spending limits. The
   plugin's gate refuses non-compliant accounts, but it is a refusal check,
   not a spending ceiling — the console limits are the real money control.
 
 ## Configure the profile
 
-Point the profile at the provider and pick a model from Vibe's catalogue:
+Make it the profile's provider in its `config.yaml` (`model.provider:
+mistral-vibe-acp`, `model.default: <model>`), or pick it per run, with a model
+from Vibe's catalogue:
 
 ```bash
 hermes -p <profile> chat -q "<prompt>" --oneshot -Q \
@@ -175,7 +195,7 @@ The model generates at about 185 tokens/s (reasoning included). Hermes does not 
 - **Only four Hermes tools are bridged:** `memory`, `todo_list`,
   `skill_view`, `skills_list`. Other Hermes tools are not available on this
   path, and the todo state lives in the bridge subprocess for now (see
-  `../SECURITY.md`).
+  [SECURITY.md](https://github.com/FabioCamin8/hermes-mistral-vibe/blob/main/SECURITY.md)).
 - **ACP overhead is real.** We measured roughly 24× the latency and
   ~390× the tokens of a bare API call on one account. Those tokens are
   subscription tokens, but your allowance drains faster per turn.

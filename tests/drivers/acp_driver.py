@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "hermes_plugin" / "mistral_vibe_min"))
 
 from vibe_core.acp import AcpClient, AcpError, AcpTimeout  # noqa: E402
 from vibe_core.gate import AccountGate, GateRefused, load_fingerprint, save_fingerprint  # noqa: E402

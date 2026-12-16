@@ -72,9 +72,6 @@ process group, so teardown only ever kills our own child.
   per turn than a direct API call (we measured roughly 24× latency and
   ~390× tokens on one account). Those are subscription tokens, but they are
   your allowance.
-- **Session working directory.** On the fallback path (when `vibe_core` is
-  not importable, e.g. a plugin copied without the vendored `vibe_core/`),
-  turns use Hermes' session cwd rather than a private empty directory.
 - **Bridge subprocess state.** The tool bridge runs as a subprocess; its todo
   state is private to that subprocess and is not yet the live Hermes agent's
   todo state (memory writes land on disk and reload next turn).
