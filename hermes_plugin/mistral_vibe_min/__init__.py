@@ -840,6 +840,31 @@ def _resume_miss(saved: Any, spec_digest: str, tools_digest: str, messages: list
     return "history" if differ is None else f"history@{differ}"
 
 
+_RESUME_FAILURES = {
+    "busy": "the saved Vibe session is open in another vibe-acp process (another gateway or a vibe "
+            "client on the same VIBE_HOME); close it there to resume. Sending the full history instead.",
+    "not_found": "Vibe no longer has the saved session (deleted or a different VIBE_HOME). "
+                 "Sending the full history instead.",
+}
+
+
+def _resume_failure(exc: BaseException) -> tuple[str, str]:
+    """Why session/resume failed, as a fixed cause and sentence (never Vibe's message: it names ids)."""
+    seen: BaseException | None = exc
+    while seen is not None:
+        data = getattr(seen, "data", None)
+        code = data.get("harnessCode") if isinstance(data, dict) else None
+        text = str(getattr(seen, "message", None) or seen).lower()
+        # Vibe 3.2.3: -31011 "This session is open in another Vibe window"; newer: harnessCode session_busy
+        if code == "session_busy" or getattr(seen, "code", None) == -31011 or "open in another" in text \
+                or "already open" in text:
+            return "busy", _RESUME_FAILURES["busy"]
+        if code == "session_not_found" or "not found" in text:
+            return "not_found", _RESUME_FAILURES["not_found"]
+        seen = seen.__cause__
+    return "other", "session/resume failed; sending the full history instead."
+
+
 # Conversation -> the Vibe session holding it, so a restarted gateway resumes it (session/resume)
 # instead of resending the whole history. Hashes only: never message text or the session key.
 _STORE_LOCK = threading.Lock()
@@ -1314,7 +1339,8 @@ class VibeClient:
                 conv.session.renew(resume_id=resume_id)
             return True
         except Exception as exc:  # renew closed the process; the caller opens another
-            _persist_log(event="resume_failed", error=type(exc).__name__,
+            cause, detail = _resume_failure(exc)
+            _persist_log(event="resume_failed", error=type(exc).__name__, cause=cause, detail=detail,
                          reason=getattr(exc, "gate_reason", None) or getattr(exc, "category", None))
             return False
 

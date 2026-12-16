@@ -891,7 +891,29 @@ def test_restart_with_changed_history_or_failed_resume_sends_the_full_prompt(
     assert _session_of(pools).prompts == ["FULL:hi, edited|reply 1|next|reply 1|more"]
     log = [json.loads(line) for line in (home / "logs" / "hmv-persist.log").read_text().splitlines()]
     assert [e["event"] for e in log[-2:]] == ["resume_failed", "completion"]
+    assert log[-2]["cause"] == "not_found" and "full history" in log[-2]["detail"]
     assert log[-1]["reason"] == "resume_failed"
+
+
+def test_resume_failure_names_a_session_open_elsewhere_without_vibes_text(plugin: Any) -> None:
+    module, _, _ = plugin
+    from vibe_core.acp import AcpError
+    from vibe_core.client import TurnError
+
+    def wrapped(inner: Exception) -> TurnError:
+        try:
+            raise TurnError("transport failure (protocol)", category="protocol") from inner
+        except TurnError as exc:
+            return exc
+
+    busy = AcpError(-32009, "Session is already open: sess-123", {"harnessCode": "session_busy"})
+    cause, detail = module._resume_failure(wrapped(busy))
+    assert cause == "busy" and "another vibe-acp process" in detail and "sess-123" not in detail
+    text_323 = "This session is open in another Vibe window. Close it there, then try again."
+    vibe_323 = AcpError(-31011, text_323, {"session_id": "sess-123"})
+    assert module._resume_failure(wrapped(vibe_323))[0] == "busy"
+    assert module._resume_failure(wrapped(AcpError(-32602, "Session not found: x")))[0] == "not_found"
+    assert module._resume_failure(wrapped(AcpError(-32603, "boom")))[0] == "other"
 
 
 def test_marker_prefix_len_holds_back_only_a_possible_tag_start(plugin: Any) -> None:
